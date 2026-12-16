@@ -1,0 +1,41 @@
+[config]
+schemaVersion = "0.0.1"
+
+[package]
+namespace = "ALAN_TEAM"
+name = "StayLobby"
+versionNumber = "1.0.1"
+description = "V81 · 降落后保留 Steam 大厅，回到轨道自动开放。中途观战默认关闭，房主开启后，装了 StayLobby 的朋友可中途观战，原有队友无需安装。Keep your lobby open. Friends with StayLobby can spectate after landing if enabled by the host."
+websiteUrl = "https://github.com/AlanCratys/StayLobby-V81-Releases"
+containsNsfwContent = false
+
+[package.dependencies]
+BepInEx-BepInExPack = "5.4.2305"
+
+[build]
+icon = "./thunderstore/icon.png"
+readme = "./README.md"
+outdir = "./dist"
+
+[[build.copy]]
+source = "./CHANGELOG.md"
+target = "CHANGELOG.md"
+
+[[build.copy]]
+source = "./LICENSE"
+target = "LICENSE"
+
+[[build.copy]]
+source = "./NOTICE.md"
+target = "NOTICE.md"
+
+[[build.copy]]
+source = "./bin/Release/netstandard2.1/StayLobby.dll"
+target = "plugins/StayLobby/StayLobby.dll"
+
+[publish]
+repository = "https://thunderstore.io"
+communities = ["lethal-company"]
+
+[publish.categories]
+lethal-company = ["mods", "bepinex", "tweaks-and-quality-of-life", "ai-generated"]

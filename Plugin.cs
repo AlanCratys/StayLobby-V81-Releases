@@ -11,7 +11,7 @@ using Unity.Netcode;
 
 namespace StayLobby
 {
-    [BepInPlugin(Id, "StayLobby V81", "1.1.0")]
+    [BepInPlugin(Id, "StayLobby V81", "1.1.1")]
     [BepInIncompatibility("StayLobby")]
     [BepInDependency(LobbyControlAdapter.Id, BepInDependency.DependencyFlags.SoftDependency)]
     public sealed class Plugin : BaseUnityPlugin
@@ -50,7 +50,7 @@ namespace StayLobby
                     harmony.PatchAll(typeof(StandaloneLobby));
                     Logger.LogInfo("StayLobby standalone join queue ready");
                 }
-                Logger.LogInfo("StayLobby 1.1.0 spectator patches ready");
+                Logger.LogInfo("StayLobby 1.1.1 spectator patches ready");
             }
             catch (Exception exception)
             {
@@ -108,17 +108,78 @@ namespace StayLobby
             else compatible.Remove(__0.ClientNetworkId);
         }
 
+        internal static void ClearClient(ulong id)
+        {
+            compatible.Remove(id);
+            mixedCapable.Remove(id);
+        }
+
+        [HarmonyPostfix, HarmonyPatch(typeof(StartOfRound), "Start")]
+        private static void TrackHostRound(StartOfRound __instance)
+        {
+            var manager = GameNetworkManager.Instance;
+            if (!__instance || !__instance.IsHost || manager == null || manager.disableSteam || !manager.currentLobby.HasValue)
+                return;
+            var lobby = manager.currentLobby.Value;
+            trackedRound = __instance;
+            trackedLobby = lobby.Id;
+            phase = LobbyPhase.Orbit;
+            originalName = lobby.GetData("name");
+            markedName = null;
+            publishedCount = 0;
+            PublishOccupancy(__instance, lobby, true);
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(StartOfRound), "OnDestroy")]
+        [HarmonyPatch(typeof(GameNetworkManager), "SetInstanceValuesBackToDefault")]
+        private static void Reset()
+        {
+            trackedRound = null;
+            trackedLobby = default;
+            phase = LobbyPhase.Orbit;
+            originalName = null;
+            markedName = null;
+            publishedCount = 0;
+            compatible.Clear();
+            mixedCapable.Clear();
+        }
+
+        internal static DynamicTransition GetTransition(StartOfRound round)
+        {
+            if (round == null) return DynamicTransition.None;
+            return LobbyStatus.ActiveTransition(phase, round.inShipPhase, round.shipHasLanded,
+                round.shipIsLeaving, round.shipLeftAutomatically, round.beganLoadingNewLevel,
+                round.newGameIsLoading, round.travellingToNewLevel,
+                round.firingPlayersCutsceneRunning, round.suckingPlayersOutOfShip);
+        }
+
+        internal static bool IsTransitioning(StartOfRound round) =>
+            IsTracked(round, GameNetworkManager.Instance) && GetTransition(round) != DynamicTransition.None;
+
+        internal static string ArrivalRejectionReason(StartOfRound round)
+        {
+            var transition = GetTransition(round);
+            return transition != DynamicTransition.None
+                ? LobbyStatus.DescribeTransition(transition)
+                : "房间状态已变化，请返回轨道后重试。";
+        }
+
         internal static bool CanReadRoster(ulong id) => id == NetworkManager.ServerClientId || compatible.Contains(id);
         internal static bool HasVanilla(StartOfRound round) => round.ClientPlayerList.Keys.Any(id => !CanReadRoster(id));
 
         internal static bool InRound(StartOfRound round) => LobbyStatus.InRound(phase) && IsTracked(round, GameNetworkManager.Instance);
 
         internal static bool CanInvite => Settings.EnableInvites.Value && (phase == LobbyPhase.Orbit || phase == LobbyPhase.Landed)
-            && IsTracked(StartOfRound.Instance, GameNetworkManager.Instance);
+            && IsTracked(StartOfRound.Instance, GameNetworkManager.Instance)
+            && GetTransition(StartOfRound.Instance) == DynamicTransition.None;
 
         internal static bool CanSpectate(StartOfRound round, ulong client) =>
             IsTracked(round, GameNetworkManager.Instance) && LobbyStatus.CanSpectate(phase, round.shipHasLanded,
-                round.shipIsLeaving, round.allPlayersDead, round.livingPlayers,
+                round.shipIsLeaving, round.shipLeftAutomatically,
+                round.beganLoadingNewLevel || round.newGameIsLoading || round.travellingToNewLevel
+                    || round.firingPlayersCutsceneRunning || round.suckingPlayersOutOfShip,
+                round.allPlayersDead, round.livingPlayers,
                 LobbyStatus.SupportsJoin(Settings.EnableLateJoin.Value, compatible.Contains(client), HasVanilla(round),
                     Settings.AllowMixedLobby.Value, mixedCapable.Contains(client)));
 
@@ -146,6 +207,7 @@ namespace StayLobby
             originalName = lobby.GetData("name");
             markedName = null;
             manager.SetLobbyJoinable(false);
+            StandaloneLobby.CancelWaiting(LobbyStatus.DescribeTransition(DynamicTransition.Landing));
         }
 
         [HarmonyPrefix]
@@ -169,6 +231,12 @@ namespace StayLobby
             if (phase != LobbyPhase.Landing || !IsTracked(__instance, manager))
                 return;
 
+            if (__instance.shipIsLeaving || __instance.shipLeftAutomatically || __instance.allPlayersDead)
+            {
+                EnterReturning(__instance);
+                return;
+            }
+
             phase = LobbyPhase.Landed;
             Plugin.DebugLog($"phase={phase}, living={__instance.livingPlayers}");
             if (Settings.ShowLobbyStatus.Value) SetNamePrefix(manager.currentLobby.Value, "[已降落] ");
@@ -176,18 +244,49 @@ namespace StayLobby
             manager.SetLobbyJoinable(true);
         }
 
+        private static void EnterReturning(StartOfRound round)
+        {
+            var manager = GameNetworkManager.Instance;
+            if (!IsTracked(round, manager))
+                return;
+
+            manager.SetLobbyJoinable(false);
+            string reason = LobbyStatus.DescribeTransition(DynamicTransition.Returning);
+            if (phase == LobbyPhase.Returning)
+            {
+                StandaloneLobby.CancelWaiting(reason);
+                return;
+            }
+
+            phase = LobbyPhase.Returning;
+            Plugin.DebugLog($"phase={phase}, living={round.livingPlayers}");
+            if (Settings.ShowLobbyStatus.Value) SetNamePrefix(manager.currentLobby.Value, "[结算中] ");
+            PublishOccupancy(round, manager.currentLobby.Value, true);
+            StandaloneLobby.CancelWaiting(reason);
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(StartOfRound), "EndGameServerRpc")]
+        private static void OnEndGameRequested(StartOfRound __instance)
+        {
+            if (__instance.IsHost && !__instance.shipHasLanded)
+                EnterReturning(__instance);
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(StartOfRound), "ShipLeaveAutomatically")]
+        private static void OnShipLeaveAutomatically(StartOfRound __instance)
+        {
+            if (__instance.IsHost && __instance.shipLeftAutomatically)
+                EnterReturning(__instance);
+        }
+
         [HarmonyPostfix]
         [HarmonyPatch(typeof(StartOfRound), "ShipLeave")]
         private static void OnShipLeave(StartOfRound __instance)
         {
-            var manager = GameNetworkManager.Instance;
-            if (phase != LobbyPhase.Landed || !IsTracked(__instance, manager))
-                return;
-
-            phase = LobbyPhase.Returning;
-            Plugin.DebugLog($"phase={phase}, living={__instance.livingPlayers}");
-            if (Settings.ShowLobbyStatus.Value) SetNamePrefix(manager.currentLobby.Value, "[结算中] ");
-            PublishOccupancy(__instance, manager.currentLobby.Value, true);
+            if (__instance.IsHost)
+                EnterReturning(__instance);
         }
 
         [HarmonyPrefix]
@@ -217,7 +316,7 @@ namespace StayLobby
                 lobby.SetData("name", originalName);
             markedName = null;
             PublishOccupancy(__instance, lobby, true);
-            if (!LobbyControlAdapter.OwnsApproval())
+            if (!LobbyControlAdapter.OwnsApproval() && !__instance.firingPlayersCutsceneRunning && !__instance.suckingPlayersOutOfShip)
                 manager.SetLobbyJoinable(true);
         }
 
@@ -240,8 +339,11 @@ namespace StayLobby
             return code;
         }
 
-        private static bool JoinBlockedByRound(GameNetworkManager manager) =>
-            IsTracked(StartOfRound.Instance, manager) ? phase == LobbyPhase.Landing || phase == LobbyPhase.Returning : manager.gameHasStarted;
+        private static bool JoinBlockedByRound(GameNetworkManager manager)
+        {
+            var round = StartOfRound.Instance;
+            return IsTracked(round, manager) ? GetTransition(round) != DynamicTransition.None : manager.gameHasStarted;
+        }
 
         [HarmonyPostfix]
         [HarmonyPriority(Priority.Last)]
@@ -251,17 +353,31 @@ namespace StayLobby
             NetworkManager.ConnectionApprovalRequest __0, NetworkManager.ConnectionApprovalResponse __1)
         {
             var round = StartOfRound.Instance;
-            if (!InRound(round)
+            if (!IsTracked(round, __instance)
                 || NetworkManager.Singleton == null || __0.ClientNetworkId == NetworkManager.Singleton.LocalClientId)
                 return;
 
+            var transition = GetTransition(round);
+            if (!InRound(round) && transition == DynamicTransition.None)
+                return;
+
             if (Settings.DebugEnabled)
-                Plugin.DebugLog($"approval client={__0.ClientNetworkId}, phase={phase}, connected={round.connectedPlayersAmount + 1}, " +
+                Plugin.DebugLog($"approval client={__0.ClientNetworkId}, phase={phase}, transition={transition}, connected={round.connectedPlayersAmount + 1}, " +
                     $"living={round.livingPlayers}, observers={Spectators.Count}, hasVanilla={HasVanilla(round)}, mixedCapable={mixedCapable.Contains(__0.ClientNetworkId)}");
 
             if (!__1.Approved && !LobbyStatus.CanReplaceDenial(__1.Reason))
             {
                 Plugin.DebugLog($"preserved external denial client={__0.ClientNetworkId}");
+                return;
+            }
+
+            if (transition != DynamicTransition.None)
+            {
+                Plugin.DebugLog($"denied during transition client={__0.ClientNetworkId}, phase={phase}, transition={transition}");
+                __1.Approved = false;
+                __1.Pending = false;
+                __1.CreatePlayerObject = false;
+                __1.Reason = LobbyStatus.DescribeTransition(transition);
                 return;
             }
 
@@ -284,8 +400,9 @@ namespace StayLobby
             __1.Approved = false;
             __1.Pending = false;
             __1.CreatePlayerObject = false;
+            int crewTotal = Math.Max(0, LobbyStatus.Occupied(round.connectedPlayersAmount) - Spectators.Count);
             __1.Reason = Settings.ShowJoinDetails.Value
-                ? LobbyStatus.Describe(phase, moon, round.livingPlayers, LobbyStatus.Occupied(round.connectedPlayersAmount) - Spectators.Count, clock)
+                ? LobbyStatus.Describe(phase, moon, round.livingPlayers, crewTotal, clock)
                 : "请等飞船返回轨道后加入。";
         }
 

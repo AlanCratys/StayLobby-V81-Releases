@@ -57,10 +57,12 @@ namespace StayLobby
         }
 
         private static bool AllowRequest(bool open, NetworkManager.ConnectionApprovalRequest request) =>
-            open || LobbyPatches.CanSpectate(StartOfRound.Instance, request.ClientNetworkId);
+            !LobbyPatches.IsTransitioning(StartOfRound.Instance)
+            && (open || LobbyPatches.CanSpectate(StartOfRound.Instance, request.ClientNetworkId));
 
         private static bool AllowHead<T>(bool open, ConcurrentQueue<T> requests)
         {
+            if (LobbyPatches.IsTransitioning(StartOfRound.Instance)) return false;
             return open || (ReservedHead(requests) is ulong id && LobbyPatches.CanSpectate(StartOfRound.Instance, id));
         }
 

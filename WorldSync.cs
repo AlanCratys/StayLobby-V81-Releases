@@ -78,6 +78,7 @@ namespace StayLobby
             var manager = NetworkManager.Singleton;
             if (!round || !round.IsHost || manager == null || !round.ClientPlayerList.ContainsKey(senderClientId)) return;
             StandaloneLobby.CompleteIfActive(senderClientId);
+            if (round.shipIsLeaving || round.inShipPhase) return;
 
             var shipDoor = UnityEngine.Object.FindObjectOfType<HangarShipDoor>();
             bool hangarClosed = round.hangarDoorsClosed;

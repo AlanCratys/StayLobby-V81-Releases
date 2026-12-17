@@ -33,15 +33,40 @@ namespace StayLobby
         private static bool CheckArrival(StartOfRound __instance, ulong __0)
         {
             if (!__instance.IsHost || __0 == NetworkManager.ServerClientId) return true;
-            if (!pending.ContainsKey(__0) && !LobbyPatches.InRound(__instance)) return true;
-            if (pending.ContainsKey(__0) && LobbyPatches.CanSpectate(__instance, __0))
+            var transition = LobbyPatches.GetTransition(__instance);
+            bool reserved = pending.ContainsKey(__0);
+            if (transition == DynamicTransition.None)
             {
-                Plugin.DebugLog($"spectator arrived client={__0}");
-                return true;
+                if (!reserved && !LobbyPatches.InRound(__instance)) return true;
+                if (reserved && LobbyPatches.CanSpectate(__instance, __0))
+                {
+                    Plugin.DebugLog($"spectator arrived client={__0}");
+                    return true;
+                }
             }
+
             pending.Remove(__0);
-            NetworkManager.Singleton.DisconnectClient(__0, "房间状态已变化，请返回轨道后重试。");
+            StandaloneLobby.CancelClient(__0);
+            LobbyPatches.ClearClient(__0);
+            var manager = GameNetworkManager.Instance;
+            if (manager != null && !__instance.ClientPlayerList.ContainsKey(__0))
+            {
+                int before = manager.connectedPlayers;
+                manager.connectedPlayers = LobbyStatus.RollbackConnectedPlayers(before, __instance.ClientPlayerList.Count);
+                Plugin.DebugLog($"rejected arrival client={__0}, transition={transition}, reserved={reserved}, connectedPlayers={before}->{manager.connectedPlayers}, roster={__instance.ClientPlayerList.Count}");
+            }
+            NetworkManager.Singleton?.DisconnectClient(__0, LobbyPatches.ArrivalRejectionReason(__instance));
             return false;
+        }
+
+        [HarmonyPostfix, HarmonyPatch(typeof(GameNetworkManager), "Singleton_OnClientDisconnectCallback")]
+        private static void OnNetworkDisconnect(ulong __0)
+        {
+            var net = NetworkManager.Singleton;
+            if (net == null || !net.IsServer || __0 == NetworkManager.ServerClientId) return;
+            pending.Remove(__0);
+            StandaloneLobby.CancelClient(__0);
+            LobbyPatches.ClearClient(__0);
         }
 
         [HarmonyPrefix, HarmonyPriority(Priority.First)]
@@ -100,10 +125,13 @@ namespace StayLobby
         private static IEnumerator EnterView(StartOfRound round, int index, float time)
         {
             yield return null;
+            if (!round || index < 0 || index >= round.allPlayerScripts.Length) yield break;
             var player = round.allPlayerScripts[index];
-            Plugin.DebugLog($"observer waiting slot={index}, scene={round.currentLevel.sceneName}, owner={player.IsOwner}");
+            string sceneName = round.currentLevel ? round.currentLevel.sceneName : null;
+            Plugin.DebugLog($"observer waiting slot={index}, scene={sceneName}, owner={player.IsOwner}");
             float timeout = Time.realtimeSinceStartup + 30f;
-            while (observers.ContainsKey(index) && (!player.IsOwner || !SceneManager.GetSceneByName(round.currentLevel.sceneName).isLoaded))
+            while (round && !round.shipIsLeaving && !round.inShipPhase && observers.ContainsKey(index)
+                && (!player.IsOwner || string.IsNullOrEmpty(sceneName) || !SceneManager.GetSceneByName(sceneName).isLoaded))
             {
                 if (Time.realtimeSinceStartup > timeout)
                 {
@@ -112,8 +140,20 @@ namespace StayLobby
                     yield break;
                 }
                 yield return null;
+                if (round && round.currentLevel) sceneName = round.currentLevel.sceneName;
             }
-            if (!observers.ContainsKey(index) || round.shipIsLeaving) yield break;
+            if (!round || !observers.ContainsKey(index)) yield break;
+            if (round.shipIsLeaving || round.inShipPhase)
+            {
+                if (player && player.IsOwner && round.localPlayerController != player)
+                {
+                    player.justConnected = false;
+                    player.ConnectClientToPlayerObject();
+                }
+                FinishObserverLoading();
+                Plugin.DebugLog($"observer exited early due to ship transition slot={index}, leaving={round.shipIsLeaving}, orbit={round.inShipPhase}");
+                yield break;
+            }
             try
             {
                 if (round.localPlayerController != player)
@@ -121,15 +161,18 @@ namespace StayLobby
                     player.justConnected = false;
                     player.ConnectClientToPlayerObject();
                 }
-                Plugin.DebugLog($"observer scene ready slot={index}, scene={round.currentLevel.sceneName}");
+                Plugin.DebugLog($"observer scene ready slot={index}, scene={sceneName}");
                 round.shipHasLanded = true;
                 round.shipDoorsEnabled = true;
                 round.newGameIsLoading = false;
                 GameNetworkManager.Instance.gameHasStarted = true;
                 var clock = TimeOfDay.Instance;
-                clock.globalTime = time;
-                clock.currentDayTimeStarted = true;
-                clock.movingGlobalTimeForward = round.currentLevel.planetHasTime;
+                if (clock && round.currentLevel)
+                {
+                    clock.globalTime = time;
+                    clock.currentDayTimeStarted = true;
+                    clock.movingGlobalTimeForward = round.currentLevel.planetHasTime;
+                }
                 GenerateInterior(round);
                 WorldSync.RequestSnapshot();
                 player.gameplayCamera.enabled = false;
@@ -144,23 +187,29 @@ namespace StayLobby
                 player.ChangeAudioListenerToObject(round.spectateCamera.gameObject);
                 round.SwitchCamera(round.spectateCamera);
                 var hud = HUDManager.Instance;
-                hud.HideHUD(true);
-                // Vanilla spectate HUD elements (Spectating text, player boxes, vote-to-leave)
-                // live under gameOverAnimator. Advance past the red death intro immediately so
-                // vanilla clients see clean spectate UI while ReviveDeadPlayers resets it cleanly.
-                if (hud.gameOverAnimator)
+                if (hud)
                 {
-                    hud.gameOverAnimator.ResetTrigger("revive");
-                    hud.gameOverAnimator.SetTrigger("gameOver");
-                    hud.gameOverAnimator.Update(0f);
-                    hud.gameOverAnimator.Update(5f);
+                    hud.HideHUD(true);
+                    // Vanilla spectate HUD elements (Spectating text, player boxes, vote-to-leave)
+                    // live under gameOverAnimator. Advance past the red death intro immediately so
+                    // vanilla clients see clean spectate UI while ReviveDeadPlayers resets it cleanly.
+                    if (hud.gameOverAnimator)
+                    {
+                        hud.gameOverAnimator.ResetTrigger("revive");
+                        hud.gameOverAnimator.SetTrigger("gameOver");
+                        hud.gameOverAnimator.Update(0f);
+                        hud.gameOverAnimator.Update(5f);
+                    }
                 }
                 player.isInGameOverAnimation = 0f;
                 player.hasBegunSpectating = true;
                 nextPlayer.Invoke(player, new object[] { false });
-                if (player.spectatedPlayerScript)
-                    hud.SetSpectatingTextToPlayer(player.spectatedPlayerScript);
-                hud.UpdateBoxesSpectateUI();
+                if (hud)
+                {
+                    if (player.spectatedPlayerScript)
+                        hud.SetSpectatingTextToPlayer(player.spectatedPlayerScript);
+                    hud.UpdateBoxesSpectateUI();
+                }
                 FinishObserverLoading();
                 Plugin.DebugLog($"spectator camera active slot={index}, target={player.spectatedPlayerScript?.playerClientId}, loading=false");
             }
@@ -194,7 +243,7 @@ namespace StayLobby
         private static void AfterSceneSync(StartOfRound __instance, string __1)
         {
             if (__instance.IsHost || __instance.shipIsLeaving ||
-                __instance.currentLevel.sceneName != __1 || !observers.ContainsKey(__instance.thisClientPlayerId)) return;
+                __instance.currentLevel?.sceneName != __1 || !observers.ContainsKey(__instance.thisClientPlayerId)) return;
             FinishObserverLoading();
             Plugin.DebugLog("observer cleared late scene loading overlay");
         }
@@ -383,7 +432,7 @@ namespace StayLobby
         [HarmonyPostfix, HarmonyPatch(typeof(StartOfRound), "ReviveDeadPlayers")]
         private static void RestoreHud(bool __state)
         {
-            if (__state) HUDManager.Instance.HideHUD(false);
+            if (__state && HUDManager.Instance) HUDManager.Instance.HideHUD(false);
         }
 
         [HarmonyPrefix, HarmonyPatch(typeof(StartOfRound), "OnDestroy")]

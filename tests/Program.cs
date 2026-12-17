@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using StayLobby;
 
@@ -8,10 +9,6 @@ static void Check(bool condition, string scenario)
         throw new Exception(scenario);
 }
 
-Check(!LobbyStatus.DebugEnabled(false, false), "new config is quiet");
-Check(LobbyStatus.DebugEnabled(true, false), "experimental late join forces diagnostics");
-Check(LobbyStatus.DebugEnabled(false, true), "manual diagnostics without late join");
-Check(LobbyStatus.DebugEnabled(true, true), "both settings enabled");
 Check(!LobbyStatus.InRound(LobbyPhase.Orbit), "orbit falls through to native approval");
 Check(LobbyStatus.Occupied(0) == 1, "host occupies one slot");
 Check(LobbyStatus.ReadOccupancy(LobbyStatus.Occupied(1).ToString(), 10) == 2, "two players despite a single Steam member");
@@ -28,10 +25,35 @@ int seats = LobbyStatus.Occupied(2);
 Check(seats == 3 && LobbyStatus.Describe(LobbyPhase.Landed, "21 Offense", 2, seats - 1, "09:30")
     .Contains("存活人数：2/2"), "observer occupies a slot but is not crew");
 foreach (var phase in Enum.GetValues<LobbyPhase>())
-    Check(LobbyStatus.CanSpectate(phase, true, false, false, 1, true) == (phase == LobbyPhase.Landed), "phase " + phase);
-Check(!LobbyStatus.CanSpectate(LobbyPhase.Landed, true, false, false, 1, false), "mixed installations");
-Check(!LobbyStatus.CanSpectate(LobbyPhase.Landed, true, true, false, 1, true), "departure race");
-Check(!LobbyStatus.CanSpectate(LobbyPhase.Landed, true, false, true, 0, true), "wipe");
+    Check(LobbyStatus.CanSpectate(phase, true, false, false, false, false, 1, true) == (phase == LobbyPhase.Landed), "phase " + phase);
+Check(!LobbyStatus.CanSpectate(LobbyPhase.Landed, true, false, false, false, false, 1, false), "mixed installations");
+Check(!LobbyStatus.CanSpectate(LobbyPhase.Landed, true, true, false, false, false, 1, true), "departure race");
+Check(!LobbyStatus.CanSpectate(LobbyPhase.Landed, true, false, true, false, false, 1, true), "auto-leave midnight or wipe countdown");
+Check(!LobbyStatus.CanSpectate(LobbyPhase.Landed, true, false, false, true, false, 1, true), "loading level transition");
+Check(!LobbyStatus.CanSpectate(LobbyPhase.Landed, true, false, false, false, true, 0, true), "wipe");
+Check(LobbyStatus.DebugEnabled(true, false) && LobbyStatus.DebugEnabled(true, true)
+    && LobbyStatus.DebugEnabled(false, true) && !LobbyStatus.DebugEnabled(false, false), "debug logging matrix");
+Check(LobbyStatus.ActiveTransition(LobbyPhase.Orbit, true, false, false, false, false, false, false, false, false) == DynamicTransition.None, "stable orbit");
+Check(LobbyStatus.ActiveTransition(LobbyPhase.Orbit, false, false, false, false, false, false, false, false, false) == DynamicTransition.Landing, "orbit left ship phase");
+Check(LobbyStatus.ActiveTransition(LobbyPhase.Orbit, true, false, false, false, false, false, true, false, false) == DynamicTransition.Travelling, "orbit routing to moon");
+Check(LobbyStatus.ActiveTransition(LobbyPhase.Orbit, true, false, false, false, true, false, false, false, false) == DynamicTransition.Landing, "began loading level");
+Check(LobbyStatus.ActiveTransition(LobbyPhase.Orbit, true, false, false, false, false, true, false, false, false) == DynamicTransition.Landing, "new game loading");
+Check(LobbyStatus.ActiveTransition(LobbyPhase.Landing, false, false, false, false, false, false, false, false, false) == DynamicTransition.Landing, "landing phase");
+Check(LobbyStatus.ActiveTransition(LobbyPhase.Landed, false, true, false, false, false, false, false, false, false) == DynamicTransition.None, "stable landed");
+Check(LobbyStatus.ActiveTransition(LobbyPhase.Landed, false, false, false, false, false, false, false, false, false) == DynamicTransition.Returning, "landed flag cleared on takeoff request");
+Check(LobbyStatus.ActiveTransition(LobbyPhase.Landed, false, true, true, false, false, false, false, false, false) == DynamicTransition.Returning, "shipIsLeaving");
+Check(LobbyStatus.ActiveTransition(LobbyPhase.Landed, false, true, false, true, false, false, false, false, false) == DynamicTransition.Returning, "shipLeftAutomatically");
+Check(LobbyStatus.ActiveTransition(LobbyPhase.Returning, false, false, true, false, false, false, false, false, false) == DynamicTransition.Returning, "returning phase");
+Check(LobbyStatus.ActiveTransition(LobbyPhase.Orbit, true, false, false, false, false, false, false, true, false) == DynamicTransition.FiredCutscene, "firing cutscene");
+Check(LobbyStatus.ActiveTransition(LobbyPhase.Orbit, true, false, false, false, false, false, false, false, true) == DynamicTransition.FiredCutscene, "sucking out cutscene");
+Check(LobbyStatus.DescribeTransition(DynamicTransition.Landing).Contains("降落"), "landing message");
+Check(LobbyStatus.DescribeTransition(DynamicTransition.Returning).Contains("返回轨道"), "returning message");
+Check(LobbyStatus.DescribeTransition(DynamicTransition.Travelling).Contains("新星球"), "travelling message");
+Check(LobbyStatus.DescribeTransition(DynamicTransition.FiredCutscene).Contains("过场"), "fired cutscene message");
+Check(LobbyStatus.RollbackConnectedPlayers(6, 5) == 5, "rollback leaked connectedPlayers after arrival reject");
+Check(LobbyStatus.RollbackConnectedPlayers(5, 5) == 5, "do not drop below roster count");
+Check(LobbyStatus.RollbackConnectedPlayers(4, 5) == 4, "preserve lower count without negative drift");
+Check(LobbyStatus.RollbackConnectedPlayers(7, 5) == 6 && LobbyStatus.RollbackConnectedPlayers(6, 5) == 5, "sequential arrival rejections");
 Check(LobbyStatus.NotificationId(System.Text.Encoding.ASCII.GetBytes("81,76561198000000000,extra")) == 76561198000000000UL, "join notice id");
 Check(LobbyStatus.NotificationId(null) == 0 && LobbyStatus.NotificationId(new byte[] { 44 }) == 0, "missing notice identity");
 byte[] original = { 56, 49, 44, 49, 50 };
@@ -93,4 +115,12 @@ Check(queue.TryTake(1, out _, out _, out _) && queue.Ready(30) && queue.TryTake(
     && expired && sixth == 6 && queue.Active == 5, "expired waiter keeps active join");
 queue.Remove(5);
 Check(!queue.Busy, "lever available again");
+Check(queue.Enqueue(10, "ten", 0) && queue.Enqueue(11, "eleven", 0) && queue.Enqueue(12, "twelve", 0), "fill queue for drain");
+Check(queue.TryTake(1, out var ten, out _, out _) && ten == 10 && queue.Active == 10, "activate head before drain");
+var drained = new List<(ulong Id, string Request)>();
+queue.DrainWaiting(drained);
+Check(drained.Count == 2 && drained[0].Id == 11 && drained[1].Id == 12, "drain extracts waiting entries in order");
+Check(queue.Active == 10 && queue.Busy, "drain preserves active slot until sync or cancel");
+queue.Remove(10);
+Check(!queue.Busy, "cancel active clears queue");
 Console.WriteLine("StayLobby offline smoke checks passed.");

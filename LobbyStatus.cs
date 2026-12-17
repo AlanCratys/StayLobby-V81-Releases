@@ -6,6 +6,7 @@ using System.Linq;
 namespace StayLobby
 {
     internal enum LobbyPhase { Orbit, Landing, Landed, Returning }
+    internal enum DynamicTransition { None, Landing, Returning, Travelling, FiredCutscene }
 
     internal static class LobbyStatus
     {
@@ -92,8 +93,41 @@ namespace StayLobby
         internal static bool KeepClientMembership(bool connected, bool server, string hostProtocol) =>
             connected && !server && hostProtocol == Protocol;
 
-        internal static bool CanSpectate(LobbyPhase phase, bool landed, bool leaving, bool wiped, int living, bool compatible) =>
-            phase == LobbyPhase.Landed && landed && !leaving && !wiped && living > 0 && compatible;
+        internal static DynamicTransition ActiveTransition(
+            LobbyPhase phase,
+            bool inShipPhase,
+            bool shipHasLanded,
+            bool shipIsLeaving,
+            bool shipLeftAutomatically,
+            bool beganLoadingNewLevel,
+            bool newGameIsLoading,
+            bool travellingToNewLevel,
+            bool firingCutscene,
+            bool suckingOut)
+        {
+            if (firingCutscene || suckingOut) return DynamicTransition.FiredCutscene;
+            if (phase == LobbyPhase.Returning || shipIsLeaving || shipLeftAutomatically) return DynamicTransition.Returning;
+            if (phase == LobbyPhase.Landing || beganLoadingNewLevel || newGameIsLoading) return DynamicTransition.Landing;
+            if (travellingToNewLevel) return DynamicTransition.Travelling;
+            if (phase == LobbyPhase.Orbit && !inShipPhase) return DynamicTransition.Landing;
+            if (phase == LobbyPhase.Landed && !shipHasLanded) return DynamicTransition.Returning;
+            return DynamicTransition.None;
+        }
+
+        internal static string DescribeTransition(DynamicTransition transition) => transition switch
+        {
+            DynamicTransition.Returning => "飞船正在返回轨道，结算完成后可以加入。",
+            DynamicTransition.Travelling => "飞船正在前往新星球，请稍候重试。",
+            DynamicTransition.FiredCutscene => "飞船正在执行结算过场，请稍候重试。",
+            _ => "飞船正在降落，请等降落完成后重试。"
+        };
+
+        internal static int RollbackConnectedPlayers(int connectedPlayers, int rosterCount) =>
+            connectedPlayers > rosterCount ? connectedPlayers - 1 : connectedPlayers;
+
+        internal static bool CanSpectate(LobbyPhase phase, bool landed, bool leaving, bool leftAutomatically,
+            bool loadingLevel, bool wiped, int living, bool compatible) =>
+            phase == LobbyPhase.Landed && landed && !leaving && !leftAutomatically && !loadingLevel && !wiped && living > 0 && compatible;
 
         internal static int CrewDeaths(int missing, int observers) => Math.Max(0, missing - observers);
 

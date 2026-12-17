@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using HarmonyLib;
 using Unity.Netcode;
 using UnityEngine;
@@ -73,6 +74,13 @@ namespace StayLobby
                 Reject(id, __1, "房间尚未准备好，请稍后再试。");
                 return;
             }
+            var transition = LobbyPatches.GetTransition(round);
+            if (transition != DynamicTransition.None)
+            {
+                Reject(id, __1, LobbyStatus.DescribeTransition(transition));
+                NotifyHost(__instance, __0, __1, false);
+                return;
+            }
             bool waiting = queue.Busy;
             if (!queue.Enqueue(id, __1, Time.realtimeSinceStartup))
             {
@@ -131,6 +139,26 @@ namespace StayLobby
             response.Reason = reason;
             response.Pending = false;
             Spectators.CancelReservation(id);
+            LobbyPatches.ClearClient(id);
+        }
+
+        internal static void CancelClient(ulong id) => queue.Remove(id);
+
+        internal static void CancelWaiting(string reason)
+        {
+            var drained = new List<(ulong Id, Response Request)>();
+            queue.DrainWaiting(drained);
+            for (int i = 0; i < drained.Count; i++)
+            {
+                var item = drained[i];
+                if (item.Request != null) Reject(item.Id, item.Request, reason);
+                else
+                {
+                    Spectators.CancelReservation(item.Id);
+                    LobbyPatches.ClearClient(item.Id);
+                }
+                Plugin.DebugLog($"cancelled queued join client={item.Id}, reason={reason}");
+            }
         }
 
         [HarmonyPrefix, HarmonyPatch(typeof(StartOfRound), "OnDestroy")]
@@ -163,11 +191,13 @@ namespace StayLobby
                 if (!round.ClientPlayerList.ContainsKey(stalled))
                 {
                     Spectators.CancelReservation(stalled);
-                    NetworkManager.Singleton.DisconnectClient(stalled, "加入同步超时，请重试。");
+                    LobbyPatches.ClearClient(stalled);
+                    NetworkManager.Singleton?.DisconnectClient(stalled, "加入同步超时，请重试。");
                 }
             }
             if (!queue.TryTake(now, out ulong id, out var response, out bool expired)) return;
             var lobby = GameNetworkManager.Instance.currentLobby;
+            var transition = LobbyPatches.GetTransition(round);
             string reason = null;
             if (!response.Approved || !response.Pending)
             {
@@ -176,8 +206,10 @@ namespace StayLobby
                 return;
             }
             if (expired) reason = "等待加入超时，请重试。";
-            else if (!lobby.HasValue || round.shipIsLeaving || round.beganLoadingNewLevel)
+            else if (!lobby.HasValue)
                 reason = "飞船状态已变化，请稍后重试。";
+            else if (transition != DynamicTransition.None)
+                reason = LobbyStatus.DescribeTransition(transition);
             else if (round.connectedPlayersAmount + 1 >= Math.Min(lobby.Value.MaxMembers, round.allPlayerScripts.Length))
                 reason = "Lobby is full!";
             else if (Spectators.IsReserved(id, response) ? !LobbyPatches.CanSpectate(round, id)
@@ -231,7 +263,7 @@ namespace StayLobby
         {
             if (!Settings.WaitForSync.Value || !queue.Busy || !__instance.IsHost || !__instance.inShipPhase) return true;
             UnityEngine.Object.FindObjectOfType<StartMatchLever>()?.CancelStartGameClientRpc();
-            HUDManager.Instance.DisplayTip("等待玩家加入", "玩家同步完成后，请重新拉杆。");
+            HUDManager.Instance?.DisplayTip("等待玩家加入", "玩家同步完成后，请重新拉杆。");
             return false;
         }
     }

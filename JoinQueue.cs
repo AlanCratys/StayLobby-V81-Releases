@@ -48,6 +48,14 @@ namespace StayLobby
             waiting.RemoveAll(item => item.Id == id);
         }
 
+        internal void DrainWaiting(List<(ulong Id, T Request)> removed)
+        {
+            if (waiting.Count == 0) return;
+            for (int i = 0; i < waiting.Count; i++)
+                removed.Add((waiting[i].Id, waiting[i].Request));
+            waiting.Clear();
+        }
+
         internal void Clear()
         {
             waiting.Clear();

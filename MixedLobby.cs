@@ -106,24 +106,32 @@ namespace StayLobby
                 deferred.RemoveWhere(id => !roster.ContainsKey(id));
                 if (deferred.Count == 0) return;
                 var recipients = roster.Keys.Where(id => !LobbyPatches.CanReadRoster(id)).ToArray();
-                if (recipients.Length == 0) return;
+                if (recipients.Length == 0)
+                {
+                    deferred.Clear();
+                    return;
+                }
                 var players = round.allPlayerScripts;
                 var ids = Enumerable.Repeat(999UL, players.Length).ToArray();
                 foreach (var pair in roster) ids[pair.Value] = pair.Key;
                 var clock = TimeOfDay.Instance;
                 var terminal = UnityEngine.Object.FindObjectOfType<Terminal>();
                 orbitRecipients = recipients;
-                foreach (ulong id in deferred)
+                foreach (ulong id in deferred.ToArray())
                 {
-                    if (!roster.TryGetValue(id, out int slot)) continue;
+                    if (!roster.TryGetValue(id, out int slot))
+                    {
+                        deferred.Remove(id);
+                        continue;
+                    }
                     // V81 adds one to the pre-join count, which excludes the host.
                     sendRoster.Invoke(round, new object[] { id, roster.Count - 2, ids, slot, terminal.groupCredits,
                         round.currentLevelID, clock.profitQuota, (int)clock.timeUntilDeadline, clock.quotaFulfilled,
                         round.randomMapSeed, round.isChallengeFile });
+                    deferred.Remove(id);
                 }
                 // Clear deferred routing before broadcasting refreshed SteamIDs/names to all clients.
                 orbitRecipients = null;
-                deferred.Clear();
                 sendNames.Invoke(players[0], new object[] { players.Select(p => p.playerSteamId).ToArray() });
                 Plugin.DebugLog($"mixed lobby: published crew to {recipients.Length} vanilla clients in orbit and refreshed names");
             }
@@ -134,7 +142,6 @@ namespace StayLobby
             finally
             {
                 orbitRecipients = null;
-                deferred.Clear();
             }
         }
 

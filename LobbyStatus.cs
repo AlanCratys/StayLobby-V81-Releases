@@ -81,6 +81,17 @@ namespace StayLobby
 
         internal static bool InRound(LobbyPhase phase) => phase != LobbyPhase.Orbit;
 
+        // Occupied slots include the host, dead crew and late observers, but not queued requests.
+        internal static int Occupied(int connectedWithoutHost) => connectedWithoutHost + 1;
+
+        internal static int ReadOccupancy(string value, int capacity) =>
+            int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int count)
+                && count > 0 && count <= capacity ? count : 0;
+
+        internal const string Protocol = "1.1.0";
+        internal static bool KeepClientMembership(bool connected, bool server, string hostProtocol) =>
+            connected && !server && hostProtocol == Protocol;
+
         internal static bool CanSpectate(LobbyPhase phase, bool landed, bool leaving, bool wiped, int living, bool compatible) =>
             phase == LobbyPhase.Landed && landed && !leaving && !wiped && living > 0 && compatible;
 

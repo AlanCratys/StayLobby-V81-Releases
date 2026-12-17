@@ -4,8 +4,8 @@ schemaVersion = "0.0.1"
 [package]
 namespace = "ALAN_TEAM"
 name = "StayLobby"
-versionNumber = "1.0.1"
-description = "V81 · 降落后保留 Steam 大厅，回到轨道自动开放。中途观战默认关闭，房主开启后，装了 StayLobby 的朋友可中途观战，原有队友无需安装。Keep your lobby open. Friends with StayLobby can spectate after landing if enabled by the host."
+versionNumber = "1.1.0"
+description = "V81 · 降落后保留 Steam 大厅，刷新列表查看实际占位人数，回到轨道自动开放。中途观战默认关闭，房主开启后，装了 StayLobby 的朋友可中途观战，原有队友无需安装。Keep your lobby open and show occupied slots. Friends with StayLobby can spectate after landing if enabled by the host."
 websiteUrl = "https://github.com/AlanCratys/StayLobby-V81-Releases"
 containsNsfwContent = false
 

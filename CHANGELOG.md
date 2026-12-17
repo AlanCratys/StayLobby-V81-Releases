@@ -1,3 +1,9 @@
+# 1.1.0
+
+- 修复降落后大厅人数可能只剩房主的问题。房主和浏览者更新后，刷新列表即可查看实际占位人数，房名保留原有阶段标记。
+- 新版队友在兼容房间降落时保留 Steam 大厅成员身份。混装时，旧版浏览者仍可能少算人数。
+- Fixed undercounting after landing. Update both host and browser and refresh the lobby list to see occupied slots. Older browsers can still undercount mixed groups.
+
 # 1.0.1
 
 - 精简安装包，源码和构建工具移至 GitHub。游戏功能和配置保持不变。

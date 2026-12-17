@@ -4,6 +4,12 @@
 
 **默认只需房主安装。** 飞船降落后，后来者默认不能进入本局。入房请求到达房主时，房主可向对方显示星球、存活人数和游戏内时间。大厅已满、版本不符或 Steam 连接失败时，仍可能看到游戏原有提示。
 
+## 降落后的人数
+
+房主和查看列表的玩家都更新到 1.1.0 后，刷新大厅即可在人数栏查看实际占位。例如两名船员都在船上，十人房显示 `2 / 10`。阵亡船员和中途观战者仍占位，排队者不占位。入房提示里的存活比例只统计船员。
+
+新版队友降落时会留在兼容的 Steam 大厅。原版或旧版浏览者只看到 Steam 成员数，混装时仍可能偏低。房名只显示阶段。此更新已通过离线检查，Steam 多人实测待确认。
+
 ## 中途观战（实验性，默认关闭）
 
 **只需房主和想中途加入的朋友安装 StayLobby。** 已经在船上的队友可以继续玩原版。房主在配置文件的 `[Lobby]` 下将 `EnableLateJoin` 设为 `true`，保留默认的 `AllowMixedLobby = true` 即可。中途加入的朋友无需改设置。开启后，房主会自动记录详细调试日志。
@@ -55,6 +61,8 @@ EnableDebugLogging = false
 
 ## English
 
+With 1.1.0 on the host and browser, refresh the list to see occupied slots, including dead players and late spectators. Older browsers may undercount mixed lobbies.
+
 Keep your Steam lobby visible after landing and reopen it when the ship returns to orbit. Only the host needs StayLobby for the default features. Friends-only lobbies stay private.
 
 **Experimental late spectating is off by default.** Only the host and friends joining after landing need StayLobby. Crew already aboard can play vanilla. The host sets `EnableLateJoin = true` under `[Lobby]` and leaves `AllowMixedLobby = true` at its default. Spectators take up a slot and can start playing when the ship returns to orbit. In mixed lobbies, spectators cannot transmit in-game voice, even to dead crew. Vanilla players receive the updated roster in orbit. Multiplayer compatibility testing is ongoing.
@@ -69,4 +77,4 @@ Enabling late spectating automatically turns on local debug logs in `BepInEx/Log
 
 来源与授权见 `NOTICE.md` 和 `LICENSE`。AI-assisted development, testing, icon design and documentation.
 
-[完整对应源码与构建说明 · Corresponding source and build files · v1.0.1](https://github.com/AlanCratys/StayLobby-V81-Releases/tree/v1.0.1)
+[完整对应源码与构建说明 · Corresponding source and build files · v1.1.0](https://github.com/AlanCratys/StayLobby-V81-Releases/tree/v1.1.0)

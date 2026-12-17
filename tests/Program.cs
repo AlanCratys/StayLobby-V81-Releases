@@ -13,6 +13,20 @@ Check(LobbyStatus.DebugEnabled(true, false), "experimental late join forces diag
 Check(LobbyStatus.DebugEnabled(false, true), "manual diagnostics without late join");
 Check(LobbyStatus.DebugEnabled(true, true), "both settings enabled");
 Check(!LobbyStatus.InRound(LobbyPhase.Orbit), "orbit falls through to native approval");
+Check(LobbyStatus.Occupied(0) == 1, "host occupies one slot");
+Check(LobbyStatus.ReadOccupancy(LobbyStatus.Occupied(1).ToString(), 10) == 2, "two players despite a single Steam member");
+Check(LobbyStatus.ReadOccupancy("10", 10) == 10, "full MoreCompany lobby");
+foreach (var invalid in new[] { null, "", "0", "-1", "11", "2/10", "2147483648" })
+    Check(LobbyStatus.ReadOccupancy(invalid, 10) == 0, "preserve Steam display on invalid count");
+Check(LobbyStatus.ReadOccupancy("2", 0) == 0, "unknown capacity");
+Check(LobbyStatus.KeepClientMembership(true, false, "1.1.0"), "StayLobby client stays listed on landing");
+Check(!LobbyStatus.KeepClientMembership(false, false, "1.1.0"), "disconnected client");
+Check(!LobbyStatus.KeepClientMembership(true, true, "1.1.0"), "server uses tracked host path");
+foreach (string protocol in new[] { null, "", "unknown" })
+    Check(!LobbyStatus.KeepClientMembership(true, false, protocol), "unrelated lobby uses vanilla leave");
+int seats = LobbyStatus.Occupied(2);
+Check(seats == 3 && LobbyStatus.Describe(LobbyPhase.Landed, "21 Offense", 2, seats - 1, "09:30")
+    .Contains("存活人数：2/2"), "observer occupies a slot but is not crew");
 foreach (var phase in Enum.GetValues<LobbyPhase>())
     Check(LobbyStatus.CanSpectate(phase, true, false, false, 1, true) == (phase == LobbyPhase.Landed), "phase " + phase);
 Check(!LobbyStatus.CanSpectate(LobbyPhase.Landed, true, false, false, 1, false), "mixed installations");

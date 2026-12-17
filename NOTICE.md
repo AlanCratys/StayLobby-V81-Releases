@@ -8,5 +8,5 @@ AI-assisted tools were used for code, testing, documentation and icon generation
 
 ALAN_TEAM contributed the V81 adaptation and optimizations. The GPL-3.0-only license in this package covers the current V81 implementation and package icon. The original StayLobby archive served as a behavior reference. The original archive, original binary, game assemblies, BepInEx, Steamworks, and Harmony are not redistributed.
 
-Corresponding source for 1.0.1 (free download via Code → Download ZIP)
-https://github.com/AlanCratys/StayLobby-V81-Releases/tree/v1.0.1
+Corresponding source for 1.1.0 (free download via Code → Download ZIP)
+https://github.com/AlanCratys/StayLobby-V81-Releases/tree/v1.1.0

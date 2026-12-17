@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection.Emit;
@@ -10,7 +11,7 @@ using Unity.Netcode;
 
 namespace StayLobby
 {
-    [BepInPlugin(Id, "StayLobby V81", "1.0.1")]
+    [BepInPlugin(Id, "StayLobby V81", "1.1.0")]
     [BepInIncompatibility("StayLobby")]
     [BepInDependency(LobbyControlAdapter.Id, BepInDependency.DependencyFlags.SoftDependency)]
     public sealed class Plugin : BaseUnityPlugin
@@ -49,7 +50,7 @@ namespace StayLobby
                     harmony.PatchAll(typeof(StandaloneLobby));
                     Logger.LogInfo("StayLobby standalone join queue ready");
                 }
-                Logger.LogInfo("StayLobby 1.0.1 spectator patches ready");
+                Logger.LogInfo("StayLobby 1.1.0 spectator patches ready");
             }
             catch (Exception exception)
             {
@@ -68,8 +69,10 @@ namespace StayLobby
         private static string originalName;
         private static string markedName;
         internal const string ProtocolKey = "ALAN_StayLobby";
-        internal const string Protocol = "1.1.0";
+        internal const string Protocol = LobbyStatus.Protocol;
         private const string MixedKey = "ALAN_SL_Mixed";
+        private const string OccupancyKey = "ALAN_SL_Occupied";
+        private static int publishedCount;
         private static readonly HashSet<ulong> compatible = new HashSet<ulong>();
         private static readonly HashSet<ulong> mixedCapable = new();
 
@@ -147,8 +150,16 @@ namespace StayLobby
 
         [HarmonyPrefix]
         [HarmonyPatch(typeof(GameNetworkManager), nameof(GameNetworkManager.LeaveLobbyAtGameStart))]
-        private static bool KeepHostLobby(GameNetworkManager __instance) =>
-            phase != LobbyPhase.Landing || !IsTracked(StartOfRound.Instance, __instance);
+        private static bool LeaveAtGameStart(GameNetworkManager __instance)
+        {
+            if (phase == LobbyPhase.Landing && IsTracked(StartOfRound.Instance, __instance)) return false;
+            // V81 also calls this from the client's openingDoorsSequence. Leaving here
+            // removes a still-connected crew member from Steam's native MemberCount.
+            var net = NetworkManager.Singleton;
+            if (__instance.disableSteam || !__instance.currentLobby.HasValue || !net) return true;
+            return !LobbyStatus.KeepClientMembership(net.IsConnectedClient, net.IsServer,
+                __instance.currentLobby.Value.GetData(ProtocolKey));
+        }
 
         [HarmonyPostfix]
         [HarmonyPatch(typeof(StartOfRound), "OnShipLandedMiscEvents")]
@@ -161,6 +172,7 @@ namespace StayLobby
             phase = LobbyPhase.Landed;
             Plugin.DebugLog($"phase={phase}, living={__instance.livingPlayers}");
             if (Settings.ShowLobbyStatus.Value) SetNamePrefix(manager.currentLobby.Value, "[已降落] ");
+            PublishOccupancy(__instance, manager.currentLobby.Value, true);
             manager.SetLobbyJoinable(true);
         }
 
@@ -175,6 +187,7 @@ namespace StayLobby
             phase = LobbyPhase.Returning;
             Plugin.DebugLog($"phase={phase}, living={__instance.livingPlayers}");
             if (Settings.ShowLobbyStatus.Value) SetNamePrefix(manager.currentLobby.Value, "[结算中] ");
+            PublishOccupancy(__instance, manager.currentLobby.Value, true);
         }
 
         [HarmonyPrefix]
@@ -203,6 +216,7 @@ namespace StayLobby
             if (markedName != null && lobby.GetData("name") == markedName)
                 lobby.SetData("name", originalName);
             markedName = null;
+            PublishOccupancy(__instance, lobby, true);
             if (!LobbyControlAdapter.OwnsApproval())
                 manager.SetLobbyJoinable(true);
         }
@@ -271,13 +285,52 @@ namespace StayLobby
             __1.Pending = false;
             __1.CreatePlayerObject = false;
             __1.Reason = Settings.ShowJoinDetails.Value
-                ? LobbyStatus.Describe(phase, moon, round.livingPlayers, round.connectedPlayersAmount + 1 - Spectators.Count, clock)
+                ? LobbyStatus.Describe(phase, moon, round.livingPlayers, LobbyStatus.Occupied(round.connectedPlayersAmount) - Spectators.Count, clock)
                 : "请等飞船返回轨道后加入。";
         }
 
         private static bool IsTracked(StartOfRound round, GameNetworkManager manager) =>
             round != null && round.IsHost && round == trackedRound && manager != null && !manager.disableSteam
             && manager.currentLobby.HasValue && manager.currentLobby.Value.Id.Equals(trackedLobby);
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(StartOfRound), "OnPlayerConnectedClientRpc")]
+        [HarmonyPatch(typeof(StartOfRound), "OnPlayerDC")]
+        private static void RosterChanged(StartOfRound __instance)
+        {
+            var manager = GameNetworkManager.Instance;
+            if (phase != LobbyPhase.Landing && IsTracked(__instance, manager))
+                PublishOccupancy(__instance, manager.currentLobby.Value, false);
+        }
+
+        private static void PublishOccupancy(StartOfRound round, Lobby lobby, bool force)
+        {
+            int count = LobbyStatus.Occupied(round.connectedPlayersAmount);
+            if (count < 1 || (!force && count == publishedCount)) return;
+            if (lobby.SetData(OccupancyKey, count.ToString(System.Globalization.CultureInfo.InvariantCulture)))
+                publishedCount = count;
+            else
+                publishedCount = 0;
+        }
+
+        // MoreCompany writes MemberCount after the vanilla iterator finishes. Wrap its
+        // result so we only touch the final display, never Steam membership or admission.
+        [HarmonyPostfix, HarmonyPriority(Priority.Last), HarmonyAfter("me.swipez.melonloader.morecompany")]
+        [HarmonyPatch(typeof(SteamLobbyManager), "loadLobbyListAndFilter")]
+        private static IEnumerator ShowOccupancy(IEnumerator result, SteamLobbyManager __instance)
+        {
+            while (result.MoveNext()) yield return result.Current;
+            if (!__instance || !__instance.levelListContainer) yield break;
+            foreach (var slot in __instance.levelListContainer.GetComponentsInChildren<LobbySlot>())
+            {
+                if (!slot || !slot.playerCount) continue;
+                var lobby = slot.thisLobby;
+                if (lobby.Id.Value == 0 || lobby.GetData(ProtocolKey) != Protocol) continue;
+                int capacity = lobby.MaxMembers;
+                int count = LobbyStatus.ReadOccupancy(lobby.GetData(OccupancyKey), capacity);
+                if (count > 0) slot.playerCount.text = $"{count} / {capacity}";
+            }
+        }
 
         private static void SetNamePrefix(Lobby lobby, string prefix)
         {

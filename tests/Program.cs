@@ -9,6 +9,18 @@ static void Check(bool condition, string scenario)
         throw new Exception(scenario);
 }
 
+foreach (ulong signature in new[] { 0UL, 1UL, ulong.MaxValue })
+{
+    byte[] native = { 0, 1, 255, 44 };
+    var data = native.Concat(LobbyStatus.CapabilityMarker(signature)).ToArray();
+    Check(LobbyStatus.TakeCapabilities(ref data, out var parsed) && parsed == signature && native.SequenceEqual(data), "capability round trip");
+    var old = native.Concat(LobbyStatus.MixedMarker).ToArray();
+    Check(!LobbyStatus.TakeCapabilities(ref old, out _) && LobbyStatus.TakeMarker(ref old, out var mixedPeer) && mixedPeer, "legacy marker");
+    var broken = native.Concat(LobbyStatus.CapabilityMarker(signature)).ToArray();
+    broken[native.Length + 1] = 90;
+    var copy = broken.ToArray();
+    Check(!LobbyStatus.TakeCapabilities(ref broken, out _) && copy.SequenceEqual(broken), "malformed trailer");
+}
 Check(!LobbyStatus.InRound(LobbyPhase.Orbit), "orbit falls through to native approval");
 Check(LobbyStatus.Occupied(0) == 1, "host occupies one slot");
 Check(LobbyStatus.ReadOccupancy(LobbyStatus.Occupied(1).ToString(), 10) == 2, "two players despite a single Steam member");
@@ -123,4 +135,30 @@ Check(drained.Count == 2 && drained[0].Id == 11 && drained[1].Id == 12, "drain e
 Check(queue.Active == 10 && queue.Busy, "drain preserves active slot until sync or cancel");
 queue.Remove(10);
 Check(!queue.Busy, "cancel active clears queue");
+// Two observers reconnect on the same frame. A stale callback from the first must
+// neither release the second slot nor re-admit a duplicate while it is active.
+Check(queue.Enqueue(4, "advanced", 40) && queue.Enqueue(5, "enhanced", 40), "dual reconnect");
+Check(queue.TryTake(40, out var a, out _, out _) && a == 4 && !queue.Enqueue(4, "again", 41), "first active once");
+Check(!queue.TryTake(41, out _, out _, out _) && queue.Active == 4, "serialize observers");
+queue.Remove(4);
+Check(queue.TryTake(42, out var b, out _, out _) && b == 5, "second starts after first");
+queue.Remove(4);
+Check(queue.Active == 5 && queue.Busy, "late first callback cannot free second");
+queue.Remove(5);
+Check(!queue.Busy, "both observers ready");
+// Replay the six-instance slow-loading case. A third peer is still queued
+// beyond NGO's default ten seconds and must get the next free slot.
+foreach (ulong id in new ulong[] { 3, 4, 5 })
+    Check(queue.Enqueue(id, "observer", 50), "triple join");
+Check(queue.TryTake(50, out var firstId, out _, out _) && firstId == 3, "triple first");
+queue.Remove(3);
+Check(queue.TryTake(57, out var secondId, out _, out _) && secondId == 4, "triple second");
+Check(!queue.TryTake(61, out _, out _, out _), "slow client remains queued");
+queue.Remove(4);
+Check(queue.TryTake(68, out var thirdId, out _, out var stale) && thirdId == 5 && !stale, "third admitted at 18s");
+queue.Remove(5);
+Check(!queue.Busy, "triple complete");
+Check(LobbyStatus.CrewDeaths(6, 3) == 3 && LobbyStatus.CrewDeaths(5, 3) == 2 &&
+    LobbyStatus.CrewDeaths(3, 3) == 0, "observer exclusions on wipe, partial loss and safe return");
+RoundSnapshotTests.Run();
 Console.WriteLine("StayLobby offline smoke checks passed.");

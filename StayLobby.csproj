@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>netstandard2.1</TargetFramework>
-    <Version>1.1.1</Version>
+    <Version>1.2.0</Version>
     <LangVersion>latest</LangVersion>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <GameDir Condition="'$(GameDir)' == ''">D:\Steam\steamapps\common\Lethal Company</GameDir>
@@ -9,9 +9,9 @@
     <BepInExDir Condition="'$(BepInExDir)' == ''">$(APPDATA)\com.kesomannen.gale\lethal-company\profiles\PURE\BepInEx</BepInExDir>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="Plugin.cs;LobbyStatus.cs;Spectators.cs;WorldSync.cs;StandaloneLobby.cs;JoinQueue.cs;LobbyControlAdapter.cs;ObserverPresence.cs;MixedLobby.cs;Settings.cs" />
-    <Reference Include="DunGen;Unity.TextMeshPro;UnityEngine.AnimationModule;UnityEngine.AudioModule;UnityEngine.PhysicsModule;UnityEngine.UI;UnityEngine.UIModule" HintPath="$(ManagedDir)\%(Identity).dll" Private="false" />
+    <Compile Include="Plugin.cs;LobbyStatus.cs;Spectators.cs;VoicePool.cs;WorldSync.cs;Catchup.cs;RoundSnapshot.cs;RoundSync.cs;StandaloneLobby.cs;JoinQueue.cs;LobbyControlAdapter.cs;ObserverPresence.cs;MixedLobby.cs;Settings.cs" />
+    <Reference Include="DunGen;Unity.TextMeshPro;UnityEngine.AIModule;UnityEngine.AnimationModule;UnityEngine.AudioModule;UnityEngine.PhysicsModule;UnityEngine.UI;UnityEngine.UIModule" HintPath="$(ManagedDir)\%(Identity).dll" Private="false" />
     <Reference Include="BepInEx;0Harmony" HintPath="$(BepInExDir)\core\%(Identity).dll" Private="false" />
-    <Reference Include="Assembly-CSharp;UnityEngine;UnityEngine.CoreModule;Unity.Netcode.Runtime;Facepunch.Steamworks.Win64;DissonanceVoip" HintPath="$(ManagedDir)\%(Identity).dll" Private="false" />
+    <Reference Include="Assembly-CSharp;UnityEngine;UnityEngine.CoreModule;Unity.Netcode.Runtime;Unity.Collections;Facepunch.Steamworks.Win64;DissonanceVoip" HintPath="$(ManagedDir)\%(Identity).dll" Private="false" />
   </ItemGroup>
 </Project>

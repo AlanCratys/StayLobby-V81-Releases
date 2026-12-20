@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Reflection.Emit;
 using BepInEx;
 using HarmonyLib;
@@ -11,7 +12,7 @@ using Unity.Netcode;
 
 namespace StayLobby
 {
-    [BepInPlugin(Id, "StayLobby V81", "1.1.1")]
+    [BepInPlugin(Id, "StayLobby V81", "1.2.0")]
     [BepInIncompatibility("StayLobby")]
     [BepInDependency(LobbyControlAdapter.Id, BepInDependency.DependencyFlags.SoftDependency)]
     public sealed class Plugin : BaseUnityPlugin
@@ -25,6 +26,48 @@ namespace StayLobby
             if (Settings.DebugEnabled) Log.LogInfo("[Debug] " + message);
         }
 
+        // On a multi-scene join the ship's networked charger can spawn after Start.
+        // GI 1.5.5 dereferences it before DawnLib and vanilla can run their prefixes.
+        private void Start()
+        {
+            if (!BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue("ShaosilGaming.GeneralImprovements", out var gi)
+                || gi.Metadata.Version.ToString() != "1.5.5" || !gi.Instance) return;
+            try
+            {
+                var type = gi.Instance.GetType().Assembly.GetType("GeneralImprovements.Patches.StartOfRoundPatch");
+                var start = type?.GetMethod("Start", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic,
+                    null, new[] { typeof(StartOfRound) }, null);
+                if (start != null)
+                    new Harmony(Id + ".charger").Patch(start, transpiler: new HarmonyMethod(typeof(Plugin), nameof(GuardCharger)));
+            }
+            catch (Exception e) { Logger.LogWarning($"Optional charger compatibility unavailable: {e}"); }
+        }
+
+        private static IEnumerable<CodeInstruction> GuardCharger(IEnumerable<CodeInstruction> instructions, ILGenerator generator)
+        {
+            var code = instructions.ToList();
+            int find = code.FindIndex(i => i.opcode == OpCodes.Call && i.operand is MethodInfo m &&
+                m.Name == "FindObjectOfType" && m.ReturnType == typeof(ItemCharger) && m.GetParameters().Length == 0);
+            int end = code.FindIndex(i => i.opcode == OpCodes.Call && i.operand is MethodInfo m &&
+                m.Name == "MakeChargeStationPlaceable" && m.DeclaringType?.FullName == "GeneralImprovements.Utilities.ObjectHelper");
+            if (find < 0 || end <= find || end + 1 >= code.Count || code[find + 1].opcode != OpCodes.Callvirt)
+                return code;
+            var present = generator.DefineLabel();
+            var after = generator.DefineLabel();
+            // Harmony references Mono mscorlib.Label while this project targets netstandard.
+            var labels = AccessTools.Field(typeof(CodeInstruction), "labels");
+            ((IList)labels.GetValue(code[find + 1])).Add(present);
+            ((IList)labels.GetValue(code[end + 1])).Add(after);
+            code.InsertRange(find + 1, new[] {
+                new CodeInstruction(OpCodes.Dup), new CodeInstruction(OpCodes.Brtrue, present),
+                new CodeInstruction(OpCodes.Pop), new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(Plugin), nameof(MissingCharger))),
+                new CodeInstruction(OpCodes.Br, after)
+            });
+            return code;
+        }
+
+        private static void MissingCharger() => DebugLog("GI 1.5.5 charger absent at Start, skipped charger setup");
+
         private void Awake()
         {
             Log = Logger;
@@ -36,8 +79,19 @@ namespace StayLobby
             try
             {
                 harmony.PatchAll(typeof(LobbyPatches));
+                harmony.PatchAll(typeof(ApprovalTimeout));
                 harmony.PatchAll(typeof(Spectators));
+                // An incompatible voice overhaul must not disable the join queue and world sync.
+                try { harmony.PatchAll(typeof(VoicePool)); }
+                catch (Exception e) { Logger.LogWarning($"Voice pool compatibility patch unavailable: {e}"); }
+                UnityEngine.SceneManagement.SceneManager.sceneLoaded += Spectators.MoonSceneLoaded;
                 harmony.PatchAll(typeof(WorldSync));
+                harmony.PatchAll(typeof(SceneReadiness));
+                // V81 PlayAmbienceClipClientRpc. Skip a transient clip before NGO
+                // enters the RPC execution stage, never interrupt a state update.
+                var ambience = AccessTools.DeclaredMethod(typeof(SoundManager), "__rpc_handler_580761520");
+                if (ambience != null)
+                    harmony.Patch(ambience, prefix: new HarmonyMethod(typeof(SceneReadiness), nameof(SceneReadiness.AmbienceReady)));
                 harmony.PatchAll(typeof(MixedLobby));
                 harmony.PatchAll(typeof(Settlement));
                 if (BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey(LobbyControlAdapter.Id))
@@ -50,13 +104,64 @@ namespace StayLobby
                     harmony.PatchAll(typeof(StandaloneLobby));
                     Logger.LogInfo("StayLobby standalone join queue ready");
                 }
-                Logger.LogInfo("StayLobby 1.1.1 spectator patches ready");
+                Logger.LogInfo("StayLobby 1.2.0 spectator patches ready");
             }
             catch (Exception exception)
             {
+                enabled = false;
                 harmony.UnpatchSelf();
                 Logger.LogError($"StayLobby disabled: {exception}");
             }
+        }
+    }
+
+    // NGO can spawn the loaded moon before the local player and its camera exist.
+    [HarmonyPatch]
+    internal static class SceneReadiness
+    {
+        private static bool RemoteClient => NetworkManager.Singleton && NetworkManager.Singleton.IsClient
+            && !NetworkManager.Singleton.IsServer;
+
+        [HarmonyPrefix, HarmonyPatch(typeof(TerminalAccessibleObject), "Update")]
+        [HarmonyPatch(typeof(TimeOfDay), "SetInsideLightingDimness")]
+        [HarmonyPatch(typeof(EnemyAI), "DisableAnimatorWhenNotVisible")]
+        private static bool HasPlayer() => !RemoteClient ||
+            (GameNetworkManager.Instance && GameNetworkManager.Instance.localPlayerController);
+
+        [HarmonyPrefix, HarmonyPatch(typeof(DocileLocustBeesAI), "Update")]
+        private static bool HasCamera() => !RemoteClient ||
+            (StartOfRound.Instance && StartOfRound.Instance.activeCamera);
+
+        [HarmonyPrefix, HarmonyPatch(typeof(FoliageDetailDistance), "Start")]
+        private static bool DeferFoliage(FoliageDetailDistance __instance)
+        {
+            if (!RemoteClient || (StartOfRound.Instance && StartOfRound.Instance.localPlayerController)) return true;
+            __instance.StartCoroutine(InitializeFoliage(__instance));
+            return false;
+        }
+
+        private static IEnumerator InitializeFoliage(FoliageDetailDistance foliage)
+        {
+            while (foliage && RemoteClient)
+            {
+                if (StartOfRound.Instance && StartOfRound.Instance.localPlayerController)
+                {
+                    AccessTools.Method(typeof(FoliageDetailDistance), "Start").Invoke(foliage, null);
+                    yield break;
+                }
+                yield return null;
+            }
+        }
+
+        internal static bool AmbienceReady(NetworkBehaviour __0) =>
+            !RemoteClient || !(__0 is SoundManager sound) || sound.currentLevelAmbience;
+
+        // Use the same lookup as EnemyAI.Start if the initial swimming RPC arrives first.
+        [HarmonyPrefix, HarmonyPatch(typeof(EnemyAI), "SyncAgentMaskSwimmingRpc")]
+        private static void BindAgent(EnemyAI __instance)
+        {
+            if (RemoteClient && !__instance.agent)
+                __instance.agent = __instance.GetComponentInChildren<UnityEngine.AI.NavMeshAgent>();
         }
     }
 
@@ -70,6 +175,12 @@ namespace StayLobby
         private static string markedName;
         internal const string ProtocolKey = "ALAN_StayLobby";
         internal const string Protocol = LobbyStatus.Protocol;
+        private const string CapabilityKey = "ALAN_SL_C1";
+        private static readonly HashSet<ulong> suitPeers = new();
+        private static readonly HashSet<ulong> voicePeers = new();
+        internal static bool CanReadVoice(ulong id) => voicePeers.Contains(id);
+        internal static bool CanReadSuits(ulong id) => id == NetworkManager.ServerClientId || suitPeers.Contains(id);
+        internal static byte[] LocalCapabilities() => LobbyStatus.CapabilityMarker(MixedLobby.SuitManifest());
         private const string MixedKey = "ALAN_SL_Mixed";
         private const string OccupancyKey = "ALAN_SL_Occupied";
         private static int publishedCount;
@@ -82,8 +193,11 @@ namespace StayLobby
             if (__0 != Result.OK) return;
             compatible.Clear();
             mixedCapable.Clear();
+            suitPeers.Clear();
+            voicePeers.Clear();
             __1.SetData(ProtocolKey, Protocol);
             __1.SetData(MixedKey, "1");
+            __1.SetData(CapabilityKey, "1");
         }
 
         [HarmonyPostfix, HarmonyPriority(Priority.Last)]
@@ -92,7 +206,8 @@ namespace StayLobby
         {
             if (__instance.disableSteam || __instance.currentLobby?.GetData(ProtocolKey) != Protocol) return;
             var config = NetworkManager.Singleton.NetworkConfig;
-            var marker = __instance.currentLobby.Value.GetData(MixedKey) == "1" ? LobbyStatus.MixedMarker : LobbyStatus.Marker;
+            var marker = __instance.currentLobby.Value.GetData(CapabilityKey) == "1" ? LocalCapabilities() :
+                __instance.currentLobby.Value.GetData(MixedKey) == "1" ? LobbyStatus.MixedMarker : LobbyStatus.Marker;
             config.ConnectionData = config.ConnectionData.Concat(marker).ToArray();
         }
 
@@ -100,17 +215,30 @@ namespace StayLobby
         [HarmonyPatch(typeof(GameNetworkManager), "ConnectionApproval")]
         private static void ReadProtocol(ref NetworkManager.ConnectionApprovalRequest __0)
         {
-            bool matched = LobbyStatus.TakeMarker(ref __0.Payload, out bool mixed);
+            bool mixed = LobbyStatus.TakeCapabilities(ref __0.Payload, out ulong suits);
+            if (mixed) voicePeers.Add(__0.ClientNetworkId);
+            else voicePeers.Remove(__0.ClientNetworkId);
+            bool matched = mixed || LobbyStatus.TakeMarker(ref __0.Payload, out mixed);
+            suitPeers.Remove(__0.ClientNetworkId);
+            if (suits != 0 && suits == MixedLobby.SuitManifest()) suitPeers.Add(__0.ClientNetworkId);
+            Plugin.DebugLog($"suit manifest client={__0.ClientNetworkId} compatible={CanReadSuits(__0.ClientNetworkId)}");
             Plugin.DebugLog($"request client={__0.ClientNetworkId}, phase={phase}, compatible={matched}, mixedCapable={mixed}");
             if (mixed) mixedCapable.Add(__0.ClientNetworkId);
             else mixedCapable.Remove(__0.ClientNetworkId);
             if (matched) compatible.Add(__0.ClientNetworkId);
             else compatible.Remove(__0.ClientNetworkId);
+            if (!CanReadSuits(__0.ClientNetworkId) && __0.ClientNetworkId != NetworkManager.ServerClientId)
+            {
+                try { MixedLobby.ProtectSuitRack(); }
+                catch (Exception e) { Plugin.Log.LogWarning($"suit visibility unavailable: {e.Message}"); }
+            }
         }
 
         internal static void ClearClient(ulong id)
         {
             compatible.Remove(id);
+            suitPeers.Remove(id);
+            voicePeers.Remove(id);
             mixedCapable.Remove(id);
         }
 
@@ -143,6 +271,8 @@ namespace StayLobby
             publishedCount = 0;
             compatible.Clear();
             mixedCapable.Clear();
+            suitPeers.Clear();
+            voicePeers.Clear();
         }
 
         internal static DynamicTransition GetTransition(StartOfRound round)

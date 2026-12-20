@@ -12,14 +12,20 @@
 
 ## 中途观战（实验性，默认关闭）
 
-**只需房主和想中途加入的朋友安装 StayLobby（1.1.x 互通）。** 已经在船上的队友可以继续玩原版。房主在配置文件的 `[Lobby]` 下将 `EnableLateJoin` 设为 `true`，保留默认的 `AllowMixedLobby = true` 即可。中途加入的朋友无需改设置。开启后，房主会自动记录详细调试日志。
+**只需房主和想中途加入的朋友安装 StayLobby（建议双方使用 1.2.0）。** 已经在船上的队友可以继续玩原版。房主在配置文件的 `[Lobby]` 下将 `EnableLateJoin` 设为 `true`，保留默认的 `AllowMixedLobby = true` 即可。中途加入的朋友无需改设置。开启后，房主会自动记录详细调试日志。兼容端之间会同步观战者语音标识、槽位和连接编号用于绑定，不在该消息内传录音。分享日志前请先脱敏。
 
 - **什么时候能加入？** 飞船完全降落后，只要还有船员存活、房间有空位，朋友就能在起飞前加入观战。拉杆起飞、午夜/团灭自动返航、降落加载、轨道跃迁与过场期间均禁止加入。观战会占一个名额，回到轨道后才能操控角色。
 - **谁能听到观战者说话？** 如果大家都装了 StayLobby，阵亡队友可以和观战者聊天，存活队友看不到也听不到观战者。如果队里有原版玩家，观战者的游戏麦克风会暂时静音，阵亡队友也听不到他们。
 - **原版队友什么时候能看到新人？** 回到轨道后，游戏内的船员名单才会更新。Steam 成员列表可能提前显示新人。
 - 关闭中途观战只需将 `EnableLateJoin` 改回 `false`。保留大厅和回轨入房仍正常启用。
 
-**测试范围**　V81 已验证房主降落、结算和回轨时的大厅状态，以及离线回归测试。三人混装下的语音、监控、回轨交互与动态起降边界仍欢迎联机反馈。第三方观战面板可能把观战者列为阵亡。建议先使用原版星球，不要同时启用其他中途入房模组。
+**测试范围**　V81 本机六实例 LAN 模拟大厅覆盖三名观战者排队、断线重连、团灭计罚与次日自动返航。测试中有一名常驻队友仅装 MoreCompany。未验证公网 Steam、真人通话或完全无模组的客机。第三方观战面板可能把观战者列为阵亡。建议先使用原版星球，不要同时启用其他中途入房模组。
+
+### 中途加入后会同步什么？
+
+- 先由游戏建立连接和分配槽位，再由 StayLobby 补齐本局状态。新端检查分段回执，缺失时有限重试。切换星球或离开本局后，旧回执失效。
+- 新房主与新客机协商 More Suits 1.5.4 的文件清单和加载设置。无法确认匹配时会限制额外衣架，原版衣架保留。清单只核对文件路径、长度和配置，不保证材质内容一致。旧房主仍使用原有入房标记。
+- 安装端在语音播放对象就绪时重新检查绑定。仅装 MoreCompany 的队友仍可能在其他人离开后遇到原版语音对象报错。房主无法修补其他电脑的本地播放池。
 
 ## 安装与配置
 
@@ -63,7 +69,15 @@ EnableDebugLogging = false
 
 Keep your Steam lobby visible after landing, show occupied slots in the lobby browser (1.1.0+), automatically block joins during dynamic transitions (landing, takeoff, auto-leave, planet travel, and cutscenes), and reopen the room upon returning to orbit. Only the host needs StayLobby for default features. Friends-only lobbies stay private.
 
-**Experimental late spectating is off by default.** Only the host and friends joining after landing need StayLobby (1.1.x compatible). Crew already aboard can play vanilla. Set `EnableLateJoin = true` under `[Lobby]` and keep `AllowMixedLobby = true`. Spectators take up a slot and become playable in orbit. In mixed lobbies, spectators cannot transmit in-game voice, even to dead crew. Vanilla players receive the updated roster in orbit.
+**Experimental late spectating is off by default.** Only the host and friends joining after landing need StayLobby (1.2.0 recommended on both ends). Crew already aboard can play vanilla. Set `EnableLateJoin = true` under `[Lobby]` and keep `AllowMixedLobby = true`. Spectators take up a slot and become playable in orbit. In mixed lobbies, spectators cannot transmit in-game voice, even to dead crew. Vanilla players receive the updated roster in orbit.
+
+After the game assigns a slot, StayLobby fills in missing round state. New peers acknowledge snapshot sections and retry missing data a limited number of times. With More Suits 1.5.4, new peers compare file paths, sizes and configuration before showing extra suit racks. This does not verify texture contents. Older hosts receive the legacy join marker.
+
+Six local V81 instances simulated a lobby over LAN, including three queued spectators, reconnects, wipe penalties and next-day auto-departure. One crew client ran only MoreCompany alongside the test harness. Public Steam sessions, live microphones and fully unmodded clients remain unverified.
+
+StayLobby checks native voice bindings when playback becomes available. Clients running only MoreCompany can still log vanilla voice pool errors after disconnects. Installing StayLobby on the host cannot patch another computer's playback pool.
+
+Voice binding messages include the spectator’s voice identifier, slot and connection ID. They carry no recorded speech. Review session identifiers in debug logs before sharing. See NOTICE.md.
 
 Enabling late spectating automatically turns on local debug logs in `BepInEx/LogOutput.log`. Turning it off restores the manual `EnableDebugLogging` preference (`false` by default). Existing settings survive upgrades.
 
@@ -75,4 +89,4 @@ Enabling late spectating automatically turns on local debug logs in `BepInEx/Log
 
 来源与授权见 `NOTICE.md` 和 `LICENSE`。AI-assisted development, testing, icon design and documentation.
 
-[完整对应源码与构建说明 · Corresponding source and build files · v1.1.1](https://github.com/AlanCratys/StayLobby-V81-Releases/tree/v1.1.1)
+[完整对应源码与构建说明 · Corresponding source and build files · v1.2.0](https://github.com/AlanCratys/StayLobby-V81-Releases/tree/v1.2.0)

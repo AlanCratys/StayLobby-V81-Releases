@@ -1,3 +1,12 @@
+# 1.2.0
+
+- 中途观战增加分段状态补发、回执与有限重试，修正室内外环境、雷达显示和回轨状态。中途观战仍默认关闭。
+- 新端协商额外衣架可见性，旧房主保留原有连接格式。改善安装端断线后的语音播放池处理，等待语音身份与播放对象就绪后重新绑定。
+- 房主向支持的客机补发观战者语音身份，离房时提前解除对应绑定。调整排队等待时间，兼容 LobbyControl。
+- Late spectators receive round state with acknowledgements and bounded retries. Improved indoor and outdoor lighting, radar and return to orbit. Late spectating remains opt-in.
+- New peers negotiate extra suit rack visibility and retain the legacy format for older hosts. Installed clients skip released voice pool entries and recheck bindings when playback becomes available.
+- Hosts resend spectator voice identities to compatible clients. Clients release matching trackers on disconnect. Queue timeouts now account for LobbyControl.
+
 # 1.1.1
 
 - 修复起飞中途有玩家尝试加入导致本局永久卡结算的问题：当迟到客机在到达阶段被拒绝时，同步回滚已连接人数计数并立即清理入房队列，消除结算等待死锁与 30 秒同步超时。

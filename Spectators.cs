@@ -5,6 +5,7 @@ using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
 using GameNetcodeStuff;
+using Dissonance.Integrations.Unity_NFGO;
 using HarmonyLib;
 using Unity.Netcode;
 using UnityEngine;
@@ -21,6 +22,7 @@ namespace StayLobby
         private static readonly MethodInfo nextPlayer = typeof(PlayerControllerB).GetMethod("SpectateNextPlayer",
             BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
         internal static int Count => observers.Count;
+        internal static bool IsObserver(int index) => observers.ContainsKey(index);
         internal static bool HasPending => pending.Count != 0;
         internal static void Reserve(ulong client, NetworkManager.ConnectionApprovalResponse response) => pending[client] = response;
         internal static bool IsReserved(ulong client, NetworkManager.ConnectionApprovalResponse response) =>
@@ -72,14 +74,23 @@ namespace StayLobby
         [HarmonyPrefix, HarmonyPriority(Priority.First)]
         [HarmonyPatch(typeof(StartOfRound), "OnPlayerConnectedClientRpc")]
         private static void SyncRoster(StartOfRound __instance, ulong __0, ref ulong[] __2, int __3,
-            out Slot[] __state)
+            out (Slot[] Slots, float Time, LevelWeatherType Weather) __state)
         {
-            __state = LobbyStatus.Unpack(ref __2, out float time, out bool mixed);
-            if (__state != null)
+            var roster = LobbyStatus.Unpack(ref __2, out float time, out bool mixed);
+            __state = (roster, time, __instance.currentLevel ? __instance.currentLevel.currentWeather : (LevelWeatherType)(-1));
+            if (roster != null)
             {
                 if (__0 == NetworkManager.Singleton.LocalClientId)
                 {
+                    // The initial NGO additive synchronization can skip V81's
+                    // SceneManager_OnLoad. Retire the orbit sky before ChangePlanet
+                    // and spectator effects can render a frame with both suns.
+                    WorldSync.HideOrbitSky(__instance);
                     MixedLobby.SilenceLocalObserver = mixed;
+                    repairLocal = true;
+                    publishAttempts = 0;
+                    nextPublish = Time.unscaledTime + 0.5f;
+                    QueueVoiceCheck();
                     __instance.inShipPhase = false;
                     // Ship is already landed. Setting shipDoorsEnabled early keeps V81's
                     // SceneManager_OnLoadComplete1 from activating the ~5s landing overlay.
@@ -104,22 +115,116 @@ namespace StayLobby
 
         [HarmonyPostfix, HarmonyPriority(Priority.Last)]
         [HarmonyPatch(typeof(StartOfRound), "OnPlayerConnectedClientRpc")]
-        private static void ApplyRoster(StartOfRound __instance, Slot[] __state)
+        private static void ApplyRoster(StartOfRound __instance, ulong __0,
+            (Slot[] Slots, float Time, LevelWeatherType Weather) __state)
         {
-            if (__state == null) return;
+            var slots = __state.Slots;
+            if (slots == null) return;
             ReleaseAll();
-            __instance.livingPlayers = __state.Count(slot => slot == Slot.Alive);
-            for (int index = 0; index < __state.Length; index++)
+            __instance.livingPlayers = slots.Count(slot => slot == Slot.Alive);
+            for (int index = 0; index < slots.Length; index++)
             {
                 var player = __instance.allPlayerScripts[index];
-                var slot = __state[index];
+                var slot = slots[index];
                 player.isPlayerControlled = slot == Slot.Alive;
                 player.isPlayerDead = slot == Slot.Observer || slot == Slot.Dead;
                 if (slot == Slot.Observer) observers.Add(index, new ObserverPresence(player));
                 if (slot == Slot.Dead) player.DisablePlayerModel(player.gameObject, false, false);
             }
+            if (__0 != NetworkManager.Singleton.LocalClientId) BindVision(__instance);
+            else if (__instance.currentLevel)
+            {
+                WorldSync.HideOrbitSky(__instance);
+                var scene = SceneManager.GetSceneByName(__instance.currentLevel.sceneName);
+                if (!suspendedOrbitLight && scene.isLoaded) SuspendOrbitShadows(scene);
+            }
             RefreshPresence(__instance);
+            // V81 resets every non-server recipient to orbit on each roster RPC.
+            if (!__instance.IsHost && __0 != NetworkManager.Singleton.LocalClientId
+                && WorldSync.Landed(__instance))
+            {
+                if (TimeOfDay.Instance) TimeOfDay.Instance.globalTime = __state.Time;
+                __instance.currentLevel.currentWeather = __state.Weather;
+                WorldSync.RestoreMonitors(__instance);
+            }
+            if (__instance.IsHost) RefreshPublishedVoices(__instance);
             Plugin.DebugLog($"observers={Count}, living={__instance.livingPlayers}");
+        }
+
+        // Initial NGO synchronization may skip the normal Load event.
+        // The local controller can already exist before the roster arrives.
+        // Only suspend vanilla orbit shadows if a moon casts directional
+        // shadows too. Do not touch custom suns or change HDRP settings.
+        private static Light suspendedOrbitLight;
+        private static LightShadows previousOrbitShadows;
+        private static Scene shadowScene;
+        internal static void MoonSceneLoaded(Scene scene, LoadSceneMode mode)
+        {
+            if (mode == LoadSceneMode.Additive) SuspendOrbitShadows(scene);
+        }
+
+        private static void SuspendOrbitShadows(Scene scene)
+        {
+            var net = NetworkManager.Singleton;
+            if (!Settings.EnableLateJoin.Value || !net || !net.IsClient || net.IsServer ||
+                suspendedOrbitLight) return;
+            var lights = UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+            bool Shadow(Light l, string parent, string name) => l.name == name && l.transform.parent &&
+                l.transform.parent.name == parent && l.type == LightType.Directional && l.shadows != LightShadows.None;
+            var orbit = Array.Find(lights, l => l.gameObject.scene.name == "SampleSceneRelay" && Shadow(l, "Sky", "Sun"));
+            if (!orbit || !Array.Exists(lights, l => l.gameObject.scene == scene &&
+                Shadow(l, "SunAnimContainer", "SunWithShadows"))) return;
+            shadowScene = scene;
+            suspendedOrbitLight = orbit;
+            // V81 can enable the light again during roster assignment.
+            previousOrbitShadows = orbit.shadows;
+            orbit.shadows = LightShadows.None;
+            SceneManager.sceneUnloaded += RestoreOrbitLight;
+            UnityEngine.Rendering.RenderPipelineManager.beginContextRendering += GuardOrbitShadows;
+            Plugin.DebugLog($"suspended orbit shadows for {scene.name}");
+        }
+
+        // Animators can write the sky after LateUpdate, including the first
+        // frame before the roster is ready. Check the actual render boundary.
+        private static void GuardOrbitShadows(UnityEngine.Rendering.ScriptableRenderContext context, List<Camera> cameras)
+        {
+            if (suspendedOrbitLight && suspendedOrbitLight.shadows != LightShadows.None)
+                suspendedOrbitLight.shadows = LightShadows.None;
+        }
+
+        private static void RestoreOrbitLight(Scene scene)
+        {
+            if (scene != shadowScene) return;
+            SceneManager.sceneUnloaded -= RestoreOrbitLight;
+            UnityEngine.Rendering.RenderPipelineManager.beginContextRendering -= GuardOrbitShadows;
+            if (suspendedOrbitLight && suspendedOrbitLight.shadows == LightShadows.None)
+                suspendedOrbitLight.shadows = previousOrbitShadows;
+            suspendedOrbitLight = null;
+            shadowScene = default;
+        }
+
+        // A manual lever calls ShipLeave directly. Only automatic departures
+        // run V81's gameOverAnimation and switch the spectator to its handle.
+        [HarmonyPostfix, HarmonyPatch(typeof(StartOfRound), "ShipLeave")]
+        private static void FollowDeparture(StartOfRound __instance)
+        {
+            var local = __instance.localPlayerController;
+            if (!__instance.shipLeftAutomatically && local && local.isPlayerDead &&
+                IsObserver((int)local.playerClientId))
+                __instance.StartCoroutine(DepartureView(__instance, local));
+        }
+
+        private static IEnumerator DepartureView(StartOfRound round, PlayerControllerB local)
+        {
+            yield return new WaitForSeconds(1.5f);
+            if (!round || !round.shipIsLeaving || round.inShipPhase || round.shipLeftAutomatically ||
+                !local || local != round.localPlayerController || !local.isPlayerDead ||
+                !IsObserver((int)local.playerClientId) || round.overrideSpectateCamera ||
+                !round.gameOverCameraHandle || !round.spectateCamera || round.activeCamera != round.spectateCamera)
+                yield break;
+            round.SetSpectateCameraToGameOverMode(true, null);
+            local.SetSpectatedPlayerEffects(true);
+            Plugin.DebugLog("observer departure camera active");
         }
 
         private static IEnumerator EnterView(StartOfRound round, int index, float time)
@@ -174,6 +279,7 @@ namespace StayLobby
                     clock.movingGlobalTimeForward = round.currentLevel.planetHasTime;
                 }
                 GenerateInterior(round);
+                WorldSync.RestoreMonitors(round);
                 WorldSync.RequestSnapshot();
                 player.gameplayCamera.enabled = false;
                 player.visorCamera.enabled = false;
@@ -186,6 +292,7 @@ namespace StayLobby
                 player.localVisor.position = round.notSpawnedPosition.position;
                 player.ChangeAudioListenerToObject(round.spectateCamera.gameObject);
                 round.SwitchCamera(round.spectateCamera);
+                BindVision(round);
                 var hud = HUDManager.Instance;
                 if (hud)
                 {
@@ -280,11 +387,175 @@ namespace StayLobby
             manager.SetLevelObjectVariables();
         }
 
+        private static readonly FieldInfo voiceVariable = AccessTools.Field(typeof(NfgoPlayer), "_playerId");
+
+        // Refresh existing identities through NGO's normal read permissions. Do not
+        // replay a disconnected owner's value into a newly assigned player slot.
+        internal static void RefreshPublishedVoices(StartOfRound round)
+        {
+            if (!round || !round.IsHost || voiceVariable == null || !round.voiceChatModule) return;
+            try { PublishObserverIdentities(round); }
+            catch (Exception e) { Plugin.Log.LogWarning("Voice refresh skipped: " + e.Message); }
+        }
+
+        private static void PublishObserverIdentities(StartOfRound round)
+        {
+            foreach (var slot in observers.Keys)
+            {
+                var player = round.allPlayerScripts[slot];
+                if (!player || !round.ClientPlayerList.TryGetValue(player.actualClientId, out var current) ||
+                    current != slot) continue;
+                var tracker = player.GetComponentInChildren<NfgoPlayer>(true);
+                if (!tracker || !tracker.IsSpawned || tracker.OwnerClientId != player.actualClientId ||
+                    !tracker.IsTracking || string.IsNullOrEmpty(tracker.PlayerId) ||
+                    round.voiceChatModule.FindPlayer(tracker.PlayerId) == null) continue;
+                if (voiceVariable.GetValue(tracker) is NetworkVariableBase id)
+                {
+                    id.SetDirty(true);
+                    WorldSync.PublishVoice(round, slot, player.actualClientId, tracker.PlayerId);
+                    Plugin.DebugLog($"refresh native voice identity slot={slot}");
+                }
+            }
+        }
+
+        // Only retain a server hint for an existing remote observer. Never write a
+        // remote player's NetworkVariable or substitute for a valid native binding.
+        private static readonly Dictionary<NfgoPlayer, (int Slot, ulong Owner, string Name)> voiceHints = new();
+        private static readonly MethodInfo stopVoice = AccessTools.Method(typeof(NfgoPlayer), "StopTracking");
+        private static NfgoPlayer retiring;
+        private static string retiringName;
+
+        // Dissonance indexes an unlinked tracker by PlayerId on PlayerLeft. Unlink
+        // while the old identity is still available, before V81 clears its slot.
+        private static void UnlinkVoice(StartOfRound round, int slot, ulong owner)
+        {
+            if (voiceHints.Count == 0 || !round.voiceChatModule || slot < 0 || slot >= round.allPlayerScripts.Length) return;
+            var player = round.allPlayerScripts[slot];
+            var tracker = player ? player.GetComponentInChildren<NfgoPlayer>(true) : null;
+            if (!tracker || !voiceHints.TryGetValue(tracker, out var hint) || hint.Owner != owner || hint.Slot != slot ||
+                !tracker.IsTracking || !ReferenceEquals(round.voiceChatModule.FindPlayer(hint.Name)?.Tracker, tracker)) return;
+            try
+            {
+                retiring = tracker;
+                retiringName = hint.Name;
+                stopVoice?.Invoke(tracker, null);
+                Plugin.DebugLog($"released observer voice slot={slot}");
+            }
+            catch (Exception e) { Plugin.Log.LogWarning("Observer voice unlink skipped: " + e.GetBaseException().Message); }
+            finally { retiring = null; retiringName = null; }
+        }
+
+        // Local teardown can destroy every network object before OnPlayerDC.
+        // Release only the remote identities we repaired for this connection.
+        [HarmonyPrefix, HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
+        private static void ReleaseLocalVoiceLinks()
+        {
+            var round = StartOfRound.Instance;
+            if (!round || voiceHints.Count == 0 || round.IsHost) return;
+            foreach (var hint in voiceHints.Values.ToArray())
+                UnlinkVoice(round, hint.Slot, hint.Owner);
+        }
+
+        internal static void ReceiveVoice(int slot, ulong owner, string name)
+        {
+            var r = StartOfRound.Instance;
+            if (!r || r.IsHost || !IsObserver(slot) || string.IsNullOrEmpty(name) ||
+                !r.ClientPlayerList.TryGetValue(owner, out int current) || current != slot) return;
+            var player = r.allPlayerScripts[slot];
+            var tracker = player ? player.GetComponentInChildren<NfgoPlayer>(true) : null;
+            if (!tracker || tracker.IsOwner || tracker.OwnerClientId != owner) return;
+            voiceHints[tracker] = (slot, owner, name);
+            Plugin.DebugLog($"received native voice hint slot={slot}");
+            QueueVoiceCheck();
+        }
+
+        [HarmonyPostfix, HarmonyPatch(typeof(NfgoPlayer), nameof(NfgoPlayer.PlayerId), MethodType.Getter)]
+        private static void ResolveVoiceHint(NfgoPlayer __instance, ref string __result)
+        {
+            if (ReferenceEquals(__instance, retiring)) { __result = retiringName; return; }
+            if (voiceHints.Count == 0 || !voiceHints.TryGetValue(__instance, out var hint) || hint.Name == __result) return;
+            var r = StartOfRound.Instance;
+            if (!r || !r.voiceChatModule || !__instance.IsSpawned || __instance.OwnerClientId != hint.Owner ||
+                !r.ClientPlayerList.TryGetValue(hint.Owner, out int current) || current != hint.Slot ||
+                (!string.IsNullOrEmpty(__result) && r.voiceChatModule.FindPlayer(__result) != null) ||
+                r.voiceChatModule.FindPlayer(hint.Name) == null) return;
+            __result = hint.Name;
+        }
+
         private static bool syncingVoice;
+        private static float checkVoiceAt, checkVoiceUntil;
+        private static readonly MethodInfo publishVoice = AccessTools.Method(typeof(NfgoPlayer), "SetNameServerRpc", new[] { typeof(string) });
+        private static float nextPublish;
+        private static int publishAttempts;
+        private static bool repairLocal;
+
+        // VoiceChatTrackingStart skips the owner's announcement if the roster already
+        // marked it dead. Only the owner can re-announce its own Dissonance identity.
+        private static void CheckLocalVoice(StartOfRound round, float now)
+        {
+            var local = round.localPlayerController;
+            if (!repairLocal || !local || !local.IsOwner || !local.IsSpawned || now < nextPublish) return;
+            var tracker = local.GetComponentInChildren<NfgoPlayer>(true);
+            var name = round.voiceChatModule.LocalPlayerName;
+            if (!tracker || !tracker.IsOwner || !tracker.IsSpawned || string.IsNullOrEmpty(name)) return;
+            if (tracker.PlayerId == name || publishAttempts >= 2 || publishVoice == null)
+            {
+                repairLocal = false;
+                return;
+            }
+            nextPublish = now + 2f;
+            publishAttempts++;
+            try
+            {
+                publishVoice.Invoke(tracker, new object[] { name });
+                Plugin.DebugLog($"requested native observer voice identity slot={local.playerClientId} attempt={publishAttempts}");
+            }
+            catch (Exception error)
+            {
+                repairLocal = false;
+                Plugin.Log.LogWarning("Native voice announcement unavailable: " + error.GetBaseException().Message);
+            }
+        }
+
+        // V81 replicates PlayerId itself. Playback and the roster can arrive in either
+        // order. Match the current owner against Dissonance before asking V81 to bind.
+        private static void QueueVoiceCheck()
+        {
+            if (!Settings.EnableLateJoin.Value && !repairLocal && observers.Count == 0) return;
+            float now = Time.unscaledTime;
+            if (checkVoiceUntil <= now) checkVoiceAt = now + 0.2f;
+            checkVoiceUntil = now + 6f;
+        }
+
+        [HarmonyPostfix, HarmonyPatch(typeof(StartOfRound), "OnPlayerConnectedClientRpc")]
+        private static void RosterChanged() => QueueVoiceCheck();
+
+        private static void CheckVoice(StartOfRound round)
+        {
+            float now = Time.unscaledTime;
+            if (now >= checkVoiceUntil || now < checkVoiceAt || !round.voiceChatModule || round.allPlayerScripts == null) return;
+            checkVoiceAt = now + 0.5f;
+            CheckLocalVoice(round, now);
+            foreach (var player in round.allPlayerScripts)
+            {
+                if (!player || player == round.localPlayerController ||
+                    !(player.isPlayerControlled || player.isPlayerDead || IsObserver((int)player.playerClientId))) continue;
+                var tracker = player.GetComponentInChildren<NfgoPlayer>(true);
+                if (!tracker || !tracker.IsTracking || string.IsNullOrEmpty(tracker.PlayerId)) continue;
+                var state = round.voiceChatModule.FindPlayer(tracker.PlayerId);
+                if (!(state?.Playback is Dissonance.Audio.Playback.VoicePlayback playback) ||
+                    !playback.AudioSource || !playback.AudioSource.gameObject.activeInHierarchy ||
+                    player.currentVoiceChatAudioSource == playback.AudioSource) continue;
+                Plugin.DebugLog($"voice playback ready slot={player.playerClientId}, refreshing native bindings");
+                SyncObserverVoices(round);
+                break;
+            }
+        }
 
         [HarmonyPostfix, HarmonyPriority(Priority.Last), HarmonyPatch(typeof(StartOfRound), "LateUpdate")]
         private static void RefreshPresence(StartOfRound __instance)
         {
+            CheckVoice(__instance);
             bool needsBind = false;
             foreach (var observer in observers.Values)
                 if (observer.Refresh(__instance, __instance.localPlayerController, true))
@@ -309,6 +580,7 @@ namespace StayLobby
         [HarmonyPatch(typeof(PlayerVoiceIngameSettings), "OnEnable")]
         private static void OnVoicePlaybackEnabled()
         {
+            QueueVoiceCheck();
             if (observers.Count == 0) return;
             var round = StartOfRound.Instance;
             if (!round) return;
@@ -335,15 +607,60 @@ namespace StayLobby
             }
         }
 
+        private static void BindVision(StartOfRound round)
+        {
+            var local = round.localPlayerController;
+            if (!local || !IsObserver((int)local.playerClientId) ||
+                !BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey("Auuueser.EnhancedSpectator")) return;
+            Plugin.DebugLog("Enhanced observer vision ready");
+            UnityEngine.Rendering.RenderPipelineManager.beginCameraRendering += BeginVision;
+            UnityEngine.Rendering.RenderPipelineManager.endCameraRendering += EndVision;
+        }
+
+        private static Light vision;
+        private static bool loggedVision;
+        // Keep Enhanced's own grading. Borrow only the vanilla lamp for this lens.
+        private static void BeginVision(UnityEngine.Rendering.ScriptableRenderContext context, Camera camera)
+        {
+            var r = StartOfRound.Instance;
+            if (vision || !r || camera != r.spectateCamera || camera != r.activeCamera ||
+                r.overrideSpectateCamera || !WorldSync.Landed(r) || !IsObserver(r.thisClientPlayerId)) return;
+            var local = r.localPlayerController;
+            var target = local ? local.spectatedPlayerScript : null;
+            if (!local || !local.isPlayerDead || !target || !target.isPlayerControlled || target.isPlayerDead ||
+                !target.isInsideFactory || !target.nightVision) return;
+            var lamp = target.nightVision;
+            if (!lamp.isActiveAndEnabled || lamp.cullingMask != 0) return;
+            if (!loggedVision)
+            {
+                Plugin.DebugLog($"restoring observer night mask slot={target.playerClientId}");
+                loggedVision = true;
+            }
+            vision = lamp;
+            lamp.cullingMask = ~0;
+        }
+
+        private static void EndVision(UnityEngine.Rendering.ScriptableRenderContext context, Camera camera)
+        {
+            if (camera && StartOfRound.Instance && camera != StartOfRound.Instance.spectateCamera) return;
+            if (vision && vision.cullingMask == ~0) vision.cullingMask = 0;
+            vision = null;
+        }
+
         private static void ReleaseAll()
         {
+            UnityEngine.Rendering.RenderPipelineManager.beginCameraRendering -= BeginVision;
+            UnityEngine.Rendering.RenderPipelineManager.endCameraRendering -= EndVision;
+            EndVision(default, null);
+            loggedVision = false;
             foreach (var observer in observers.Values) observer.Release();
             observers.Clear();
         }
 
         [HarmonyPrefix, HarmonyPatch(typeof(StartOfRound), "OnPlayerDC")]
-        private static void ReleaseSlot(int __0, out bool __state)
+        private static void ReleaseSlot(StartOfRound __instance, int __0, ulong __1, out bool __state)
         {
+            UnlinkVoice(__instance, __0, __1);
             __state = observers.Remove(__0, out var observer);
             observer?.Release();
         }
@@ -351,6 +668,9 @@ namespace StayLobby
         [HarmonyPostfix, HarmonyPatch(typeof(StartOfRound), "OnPlayerDC")]
         private static void RemoveObserver(StartOfRound __instance, int __0, ulong __1, bool __state)
         {
+            foreach (var key in voiceHints.Where(p => p.Value.Owner == __1 || p.Value.Slot == __0).Select(p => p.Key).ToArray())
+                voiceHints.Remove(key);
+            WorldSync.ForgetClient(__1);
             pending.Remove(__1);
             if (__state) __instance.allPlayerScripts[__0].disconnectedMidGame = false;
         }
@@ -425,19 +745,32 @@ namespace StayLobby
         [HarmonyPrefix, HarmonyPatch(typeof(StartOfRound), "ReviveDeadPlayers")]
         private static void RejoinCrew(StartOfRound __instance, out bool __state)
         {
+            WorldSync.ClearRound();
             __state = observers.ContainsKey(__instance.thisClientPlayerId);
+            if (__instance.IsHost) RefreshPublishedVoices(__instance);
             ReleaseAll();
         }
 
         [HarmonyPostfix, HarmonyPatch(typeof(StartOfRound), "ReviveDeadPlayers")]
         private static void RestoreHud(bool __state)
         {
-            if (__state && HUDManager.Instance) HUDManager.Instance.HideHUD(false);
+            if (__state)
+            {
+                if (HUDManager.Instance) HUDManager.Instance.HideHUD(false);
+                repairLocal = true;
+                publishAttempts = 0;
+                nextPublish = Time.unscaledTime + 0.5f;
+            }
+            QueueVoiceCheck();
         }
 
         [HarmonyPrefix, HarmonyPatch(typeof(StartOfRound), "OnDestroy")]
         private static void Reset()
         {
+            RestoreOrbitLight(shadowScene);
+            checkVoiceAt = checkVoiceUntil = nextPublish = 0;
+            repairLocal = false;
+            voiceHints.Clear();
             WorldSync.Reset();
             MixedLobby.Reset();
             ReleaseAll();

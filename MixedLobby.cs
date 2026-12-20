@@ -14,13 +14,81 @@ namespace StayLobby
     internal static class MixedLobby
     {
         private static readonly HashSet<ulong> deferred = new();
+        private const string CosmeticMessage = "MC_CL_ReceiveCosmetics";
+        private static readonly Dictionary<ulong, (byte[] Bytes, NetworkDelivery Delivery)> pendingCosmetics = new();
+        private static bool MoreCompany114 => BepInEx.Bootstrap.Chainloader.PluginInfos
+            .TryGetValue("me.swipez.melonloader.morecompany", out var mc) && mc.Metadata.Version.ToString() == "1.14.0";
         private static readonly MethodInfo sendRoster = AccessTools.Method(typeof(StartOfRound), "OnPlayerConnectedClientRpc");
         private static readonly MethodInfo sendNames = AccessTools.Method(typeof(PlayerControllerB), "SendNewPlayerValuesClientRpc");
         private static ulong[] orbitRecipients;
         internal static bool SilenceLocalObserver { get; set; }
 
+        // More Suits appends entries in its Start prefix. V81 indexes the local
+        // unlockables array directly in UnlockableSuit.Update on initial spawn.
+        private static UnlockablesList baseList;
+        private static int originalCount;
+
+        [HarmonyPrefix, HarmonyPriority(Priority.First), HarmonyBefore("x753.More_Suits")]
+        [HarmonyPatch(typeof(StartOfRound), "Start")]
+        private static void CaptureBaseSuits(StartOfRound __instance)
+        {
+            if (!BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue("x753.More_Suits", out var mod)
+                || mod.Metadata.Version.ToString() != "1.5.4") return;
+            var list = __instance.unlockablesList;
+            if (!list || list == baseList || list.unlockables == null) return;
+            baseList = list;
+            originalCount = list.unlockables.Count;
+        }
+
+        private static ulong? manifest;
+        internal static ulong SuitManifest()
+        {
+            if (manifest.HasValue) return manifest.Value;
+            manifest = 0;
+            if (!BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue("x753.More_Suits", out var mod)
+                || mod.Metadata.Version.ToString() != "1.5.4") return 0;
+            try
+            {
+                // File order and configuration can change the numeric unlockable indices.
+                var root = BepInEx.Paths.PluginPath;
+                var inputs = new List<string> { mod.Metadata.Version.ToString() };
+                foreach (var dir in System.IO.Directory.GetDirectories(root, "moresuits", System.IO.SearchOption.AllDirectories))
+                    foreach (var file in System.IO.Directory.GetFiles(dir, "*", System.IO.SearchOption.AllDirectories))
+                        inputs.Add(System.IO.Path.GetRelativePath(root, file).Replace('\\', '/') + ":" +
+                            new System.IO.FileInfo(file).Length);
+                if (inputs.Count == 1) return 0;
+                inputs.AddRange(System.IO.File.ReadLines(System.IO.Path.Combine(BepInEx.Paths.ConfigPath, "x753.More_Suits.cfg"))
+                    .Where(line => !line.StartsWith("#") && line.Contains("=")));
+                using var sha = System.Security.Cryptography.SHA256.Create();
+                manifest = BitConverter.ToUInt64(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(string.Join("\n", inputs))), 0);
+            }
+            catch (Exception ex) { Plugin.Log.LogWarning("Suit manifest unavailable: " + ex.Message); }
+            return manifest.Value;
+        }
+
+        internal static void ProtectSuitRack()
+        {
+            var round = StartOfRound.Instance;
+            if (!Settings.EnableLateJoin.Value || !Settings.AllowMixedLobby.Value || !round ||
+                !round.IsHost || !baseList || baseList != round.unlockablesList || originalCount <= 0) return;
+            int guarded = 0;
+            foreach (var suit in UnityEngine.Object.FindObjectsByType<UnlockableSuit>(UnityEngine.FindObjectsSortMode.None))
+            {
+                if (!suit.IsSpawned || suit.syncedSuitID == null) continue;
+                int index = suit.syncedSuitID.Value;
+                if (index < originalCount || index >= baseList.unlockables.Count ||
+                    baseList.unlockables[index]?.suitMaterial == null) continue;
+                var obj = suit.NetworkObject;
+                if (obj.CheckObjectVisibility != null) continue;
+                obj.CheckObjectVisibility = LobbyPatches.CanReadSuits;
+                guarded++;
+            }
+            Plugin.DebugLog($"mixed lobby: base unlockables={originalCount} extra suit guards={guarded}");
+        }
+
         internal static void Reset()
         {
+            pendingCosmetics.Clear();
             deferred.Clear();
             orbitRecipients = null;
             SilenceLocalObserver = false;
@@ -85,10 +153,47 @@ namespace StayLobby
             return rpc;
         }
 
+        // MoreCompany 1.14 sends the slot (not the NGO client ID) as UInt64.
+        // A vanilla recipient has no head transform for an unpublished slot yet.
+        [HarmonyPrefix, HarmonyPatch(typeof(CustomMessagingManager), "SendNamedMessageToAll")]
+        private static bool RouteCosmetics(CustomMessagingManager __instance, string __0, FastBufferWriter __1, NetworkDelivery __2)
+        {
+            if (deferred.Count == 0 || __0 != CosmeticMessage || __1.Length < sizeof(ulong) || !MoreCompany114)
+                return true;
+            var round = StartOfRound.Instance;
+            if (!round || !round.IsHost) return true;
+            var bytes = __1.ToArray();
+            ulong slot = BitConverter.ToUInt64(bytes, 0);
+            foreach (ulong id in deferred)
+            {
+                if (!round.ClientPlayerList.TryGetValue(id, out int index) || (ulong)index != slot) continue;
+                pendingCosmetics[id] = (bytes, __2);
+                var visible = NetworkManager.Singleton.ConnectedClientsIds.Where(LobbyPatches.CanReadRoster).ToArray();
+                __instance.SendNamedMessage(__0, visible, __1, __2);
+                Plugin.DebugLog($"mixed lobby: held cosmetics for slot={slot}");
+                return false;
+            }
+            return true;
+        }
+
+        private static void PublishCosmetics(ulong id, ulong[] recipients)
+        {
+            if (!pendingCosmetics.Remove(id, out var packet)) return;
+            try
+            {
+                using var writer = new FastBufferWriter(packet.Bytes.Length, Unity.Collections.Allocator.Temp);
+                writer.WriteBytesSafe(packet.Bytes, packet.Bytes.Length);
+                NetworkManager.Singleton.CustomMessagingManager.SendNamedMessage(CosmeticMessage, recipients, writer, packet.Delivery);
+                Plugin.DebugLog($"mixed lobby: published cosmetics client={id}");
+            }
+            catch (Exception error) { Plugin.Log.LogWarning($"orbit cosmetic sync failed: {error}"); }
+        }
+
         [HarmonyPrefix, HarmonyPatch(typeof(StartOfRound), "OnClientDisconnectClientRpc")]
         private static bool RouteDisconnect(StartOfRound __instance, ulong __1, ref ClientRpcParams __2)
         {
             if (!__instance.IsHost || !deferred.Remove(__1)) return true;
+            pendingCosmetics.Remove(__1);
             var recipients = (__2.Send.TargetClientIds ?? __instance.ClientPlayerList.Keys.ToArray())
                 .Where(id => id != __1 && LobbyPatches.CanReadRoster(id)).ToArray();
             __2.Send.TargetClientIds = recipients;
@@ -103,11 +208,16 @@ namespace StayLobby
             try
             {
                 var roster = round.ClientPlayerList;
-                deferred.RemoveWhere(id => !roster.ContainsKey(id));
+                foreach (ulong missing in deferred.Where(id => !roster.ContainsKey(id)).ToArray())
+                {
+                    deferred.Remove(missing);
+                    pendingCosmetics.Remove(missing);
+                }
                 if (deferred.Count == 0) return;
                 var recipients = roster.Keys.Where(id => !LobbyPatches.CanReadRoster(id)).ToArray();
                 if (recipients.Length == 0)
                 {
+                    pendingCosmetics.Clear();
                     deferred.Clear();
                     return;
                 }
@@ -129,11 +239,14 @@ namespace StayLobby
                         round.currentLevelID, clock.profitQuota, (int)clock.timeUntilDeadline, clock.quotaFulfilled,
                         round.randomMapSeed, round.isChallengeFile });
                     deferred.Remove(id);
+                    PublishCosmetics(id, recipients);
                 }
                 // Clear deferred routing before broadcasting refreshed SteamIDs/names to all clients.
                 orbitRecipients = null;
-                sendNames.Invoke(players[0], new object[] { players.Select(p => p.playerSteamId).ToArray() });
-                Plugin.DebugLog($"mixed lobby: published crew to {recipients.Length} vanilla clients in orbit and refreshed names");
+                // Vanilla name resolution requires an initialized Steam Friends interface.
+                if (GameNetworkManager.Instance && !GameNetworkManager.Instance.disableSteam)
+                    sendNames.Invoke(players[0], new object[] { players.Select(p => p.playerSteamId).ToArray() });
+                Plugin.DebugLog($"mixed lobby: published crew to {recipients.Length} vanilla clients in orbit");
             }
             catch (Exception error)
             {

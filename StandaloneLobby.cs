@@ -9,13 +9,8 @@ using Response = Unity.Netcode.NetworkManager.ConnectionApprovalResponse;
 namespace StayLobby
 {
     [HarmonyPatch]
-    internal static class StandaloneLobby
+    internal static class ApprovalTimeout
     {
-        private static readonly JoinQueue<Response> queue = new();
-        private static ulong lastDenied;
-        private static float nextDenialNotice;
-        private static Coroutine admission;
-        private static StartOfRound host;
         private static NetworkConfig adjustedConfig;
         private static int previousTimeout;
         private const int ApprovalWindow = JoinQueue<Response>.Timeout + 5;
@@ -24,15 +19,23 @@ namespace StayLobby
         private static void PrepareHost(NetworkManager __instance)
         {
             var manager = GameNetworkManager.Instance;
-            if (Settings.EnableQueue.Value && manager != null && !manager.disableSteam) ExtendTimeout(__instance.NetworkConfig);
+            if (IsQueueHost(manager)) ExtendTimeout(__instance.NetworkConfig);
         }
 
         [HarmonyPrefix, HarmonyPatch(typeof(NetworkManager), nameof(NetworkManager.StartClient))]
         private static void PrepareClient(NetworkManager __instance)
         {
-            if (Settings.EnableQueue.Value && GameNetworkManager.Instance?.currentLobby?.GetData(LobbyPatches.ProtocolKey) == LobbyPatches.Protocol)
+            if (IsQueueClient(GameNetworkManager.Instance))
                 ExtendTimeout(__instance.NetworkConfig);
         }
+
+        private static bool IsQueueHost(GameNetworkManager manager) =>
+            manager && !manager.disableSteam && (Settings.EnableQueue.Value ||
+                BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey(LobbyControlAdapter.Id));
+
+        // The remote host owns the queue, independent of the client's local hosting settings.
+        private static bool IsQueueClient(GameNetworkManager manager) =>
+            manager && !manager.disableSteam && manager.currentLobby?.GetData(LobbyPatches.ProtocolKey) == LobbyPatches.Protocol;
 
         private static void ExtendTimeout(NetworkConfig config)
         {
@@ -40,7 +43,26 @@ namespace StayLobby
             adjustedConfig = config;
             previousTimeout = config.ClientConnectionBufferTimeout;
             config.ClientConnectionBufferTimeout = ApprovalWindow;
+            Plugin.DebugLog($"approval timeout {previousTimeout}->{ApprovalWindow}s");
         }
+
+        [HarmonyPrefix, HarmonyPatch(typeof(GameNetworkManager), "SetInstanceValuesBackToDefault")]
+        private static void Restore()
+        {
+            if (adjustedConfig?.ClientConnectionBufferTimeout == ApprovalWindow)
+                adjustedConfig.ClientConnectionBufferTimeout = previousTimeout;
+            adjustedConfig = null;
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class StandaloneLobby
+    {
+        private static readonly JoinQueue<Response> queue = new();
+        private static ulong lastDenied;
+        private static float nextDenialNotice;
+        private static Coroutine admission;
+        private static StartOfRound host;
 
         [HarmonyPrefix, HarmonyPatch(typeof(GameNetworkManager), "SetInstanceValuesBackToDefault")]
         private static void Reset()
@@ -50,10 +72,13 @@ namespace StayLobby
             host = null;
             queue.Clear();
             nextDenialNotice = 0;
-            if (adjustedConfig?.ClientConnectionBufferTimeout == ApprovalWindow)
-                adjustedConfig.ClientConnectionBufferTimeout = previousTimeout;
-            adjustedConfig = null;
         }
+
+        private static bool HasLobby(GameNetworkManager manager) =>
+            manager && !manager.disableSteam && manager.currentLobby.HasValue;
+
+        private static int LobbyCapacity(GameNetworkManager manager) =>
+            HasLobby(manager) ? manager.currentLobby.Value.MaxMembers : 0;
 
         [HarmonyFinalizer, HarmonyPriority(Priority.Last)]
         [HarmonyPatch(typeof(GameNetworkManager), "ConnectionApproval")]
@@ -61,7 +86,7 @@ namespace StayLobby
             Response __1, Exception __exception)
         {
             ulong id = __0.ClientNetworkId;
-            if (__exception != null || __instance.disableSteam || !__instance.currentLobby.HasValue
+            if (__exception != null || !HasLobby(__instance)
                 || id == NetworkManager.ServerClientId || __1.Pending) return;
             if (!__1.Approved || !Settings.EnableQueue.Value)
             {
@@ -101,7 +126,7 @@ namespace StayLobby
         private static void NotifyHost(GameNetworkManager manager, NetworkManager.ConnectionApprovalRequest request,
             Response response, bool waiting)
         {
-            if (!Settings.ShowJoinNotifications.Value || !HUDManager.Instance || !StartOfRound.Instance || !StartOfRound.Instance.IsHost) return;
+            if (!manager.currentLobby.HasValue || !Settings.ShowJoinNotifications.Value || !HUDManager.Instance || !StartOfRound.Instance || !StartOfRound.Instance.IsHost) return;
             // A failed name lookup or HUD mod must never interrupt connection approval.
             try
             {
@@ -196,7 +221,7 @@ namespace StayLobby
                 }
             }
             if (!queue.TryTake(now, out ulong id, out var response, out bool expired)) return;
-            var lobby = GameNetworkManager.Instance.currentLobby;
+            int capacity = LobbyCapacity(GameNetworkManager.Instance);
             var transition = LobbyPatches.GetTransition(round);
             string reason = null;
             if (!response.Approved || !response.Pending)
@@ -206,11 +231,11 @@ namespace StayLobby
                 return;
             }
             if (expired) reason = "等待加入超时，请重试。";
-            else if (!lobby.HasValue)
+            else if (capacity <= 0)
                 reason = "飞船状态已变化，请稍后重试。";
             else if (transition != DynamicTransition.None)
                 reason = LobbyStatus.DescribeTransition(transition);
-            else if (round.connectedPlayersAmount + 1 >= Math.Min(lobby.Value.MaxMembers, round.allPlayerScripts.Length))
+            else if (round.connectedPlayersAmount + 1 >= Math.Min(capacity, round.allPlayerScripts.Length))
                 reason = "Lobby is full!";
             else if (Spectators.IsReserved(id, response) ? !LobbyPatches.CanSpectate(round, id)
                 : !round.inShipPhase || LobbyPatches.InRound(round))

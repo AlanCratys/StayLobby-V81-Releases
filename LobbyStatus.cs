@@ -36,6 +36,22 @@ namespace StayLobby
         internal static ulong[] ObserverRecipients(IEnumerable<ulong> connected, ulong joining, Func<ulong, bool> canRead) =>
             connected.Where(canRead).Append(joining).Distinct().ToArray();
 
+        // Only sent to a host advertising C1. Strip our complete trailer before V81 parses the request.
+        private static readonly byte[] CapTag = System.Text.Encoding.ASCII.GetBytes(",ALAN_SLC1");
+        internal static byte[] CapabilityMarker(ulong suits) =>
+            System.Text.Encoding.ASCII.GetBytes("," + suits.ToString("X16", CultureInfo.InvariantCulture) + ",ALAN_SLC1");
+
+        internal static bool TakeCapabilities(ref byte[] data, out ulong suits)
+        {
+            suits = 0;
+            int start = (data?.Length ?? 0) - CapTag.Length - 17;
+            if (start <= 0 || data[start] != ',' || !data.AsSpan().EndsWith(CapTag) ||
+                !ulong.TryParse(System.Text.Encoding.ASCII.GetString(data, start + 1, 16),
+                    NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out suits)) return false;
+            Array.Resize(ref data, start);
+            return true;
+        }
+
         internal static bool TakeMarker(ref byte[] payload, out bool mixed)
         {
             mixed = payload != null && payload.Length > MixedMarker.Length && payload.AsSpan().EndsWith(MixedMarker);

@@ -1,3 +1,21 @@
+# 1.2.1
+
+## 中文
+
+- 修复 `More_Suits` 客机看不到额外衣架皮肤与换装同步的问题：新增 `[Lobby] HideExtraSuitsForUnverifiedClients` 独立开关（默认 `false`），默认不再对未装 `StayLobby` 的 `More_Suits` 队友隐藏衣架，关闭时自动恢复已挂可见性过滤；规范化 `SuitManifest` 哈希（按 `moresuits/` 内部相对路径排序并忽略非索引视觉配置与插件目录名差异），并通过 `ALAN_SL_C2` 能力协商与双哈希比对保持与 `1.2.0` 房主/客机的双向向下兼容。
+- 新增零冲突飞船物品/废料存档上限解锁（`[Lobby] ShipItemSaveLimit`，默认 `5000`，范围 `45–5000`，设为 `45` 恢复原版）：只升不降提升 `StartOfRound.maxShipItemCapacity`，无需 Transpile `SaveItemsInShip`，与常见飞船/修复模组零冲突，独立模式亦可完整保留 45 件以上废料存档。
+- 修复 `WorldSync` 通道跨会话陈旧注册标记问题，避免主菜单连房失败后下一局世界同步与语音/轨道同步失效。
+- 合入并固化网络与入房同步加固：清理已销毁的 `NetworkObject.m_CachedParent` 假空引用、为 `HandleConnectionApproval` 异常兜底断连、模组星球（`DawnLib` / `LLL`）中途观战前置友好提示、独立模式扩大解锁物同步包上限（512 MB）与废料同步上限（5000）、修复稀疏槽位存活循环与房主离房自动断开、新增多校验点入房队列（补齐 V81 0 参/2 参 `SyncAllPlayerLevelsServerRpc` 双重载）与可配 `JoinTimeoutSeconds`（10–120 秒），以及轨道复用槽位状态重置。
+- 强化跨模组兼容（`LobbyControl` / `LobbyCompatibility` / `LethalPerformance`）：为 `LobbyControl` 桥接 V81 0 参检查点与中途观战同步检查点；同步 `LobbyCompatibility` 的 `_joinable` 元数据并保留原版屏蔽；动态过渡期间统一返回中文过渡提示同时保留手动关房与第三方拒绝原因；迁移过时 `FindObject(s)OfType` 调用并将反射探测优化为 O(1) 目标程序集直查；更新 `ALAN_TEAM` 统一系列 `V81.09` 图标。
+
+## English
+
+- Fixed `More_Suits` clients missing extra suit racks and suit sync: added opt-in `[Lobby] HideExtraSuitsForUnverifiedClients` (default `false`) with live restore when disabled, normalized `SuitManifest` hashing independent of mod-manager folder layout, traversal order, and visual-only config options, and added `ALAN_SL_C2` negotiation with dual-hash matching for bidirectional backward compatibility with `1.2.0` hosts and clients.
+- Added zero-conflict ship item/scrap save limit unlock (`[Lobby] ShipItemSaveLimit`, default `5000`, range `45–5000`, set `45` for vanilla): monotonically raises `StartOfRound.maxShipItemCapacity` without transpiling `SaveItemsInShip`, avoiding conflicts with ship/fix mods and preserving >45 ship items in standalone mode.
+- Fixed stale `WorldSync` channel registration across failed/restarted sessions by tracking the active `CustomMessagingManager` instance and resetting on `SetInstanceValuesBackToDefault`.
+- Consolidated network and join-sync hardening: fake-null `NetworkObject.m_CachedParent` cleanup, `HandleConnectionApproval` exception loop guard, mod-moon (`DawnLib`/`LLL`) late-join pre-check, expanded unlockables buffer & scrap sync cap in standalone mode, sparse-slot alive loop fix, host-leave disconnect, multi-checkpoint join queue (hooking both 0-arg and 2-arg `HUDManager.SyncAllPlayerLevelsServerRpc`) with configurable `JoinTimeoutSeconds` (10–120s), and orbit slot state reset (preserving held-item weight).
+- Enhanced modpack interop (`LobbyControl` / `LobbyCompatibility` / `LethalPerformance`): bridged V81's 0-arg `SyncAllPlayerLevelsServerRpc()` and mid-round observer `WorldSync` completion into `LobbyControl` checkpoints, synchronized `LobbyCompatibility`'s `_joinable` metadata while preserving its `joinable=false` vanilla shield, kept manual closes and third-party refusal reasons intact, replaced deprecated `FindObject(s)OfType` calls and AppDomain scans with O(1) lookups, and updated to the `ALAN_TEAM` `V81.09` series icon.
+
 # 1.2.0
 
 - 中途观战增加分段状态补发、回执与有限重试，修正室内外环境、雷达显示和回轨状态。中途观战仍默认关闭。

@@ -141,14 +141,106 @@ namespace StayLobby
         internal static int RollbackConnectedPlayers(int connectedPlayers, int rosterCount) =>
             connectedPlayers > rosterCount ? connectedPlayers - 1 : connectedPlayers;
 
+        internal static int ClampJoinTimeout(int seconds) => Math.Clamp(seconds, 10, 120);
+
+        internal const int VanillaShipItemCapacity = 45;
+        internal const int DefaultShipItemSaveLimit = 5000;
+        internal static int ClampShipItemSaveLimit(int limit) => Math.Clamp(limit, VanillaShipItemCapacity, DefaultShipItemSaveLimit);
+        internal static int ResolveShipItemCapacity(int current, int configuredLimit)
+        {
+            int target = ClampShipItemSaveLimit(configuredLimit);
+            return current < target ? target : current;
+        }
+
+        private static readonly HashSet<string> SuitIndexConfigKeys = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "Disabled Suit List",
+            "Ignore !less-suits.txt",
+            "Unlock All Suits",
+            "Max Suits"
+        };
+
+        // Normalize More_Suits inputs independent of plugin folder layout (Gale/r2modman/manual)
+        // and non-index visual settings (e.g. rack spacing or name suffix).
+        internal static ulong ComputeNormalizedSuitManifest(
+            IEnumerable<(string RelativePath, long Length)> suitFiles,
+            IEnumerable<string> configLines)
+        {
+            if (suitFiles == null) return 0;
+            var normalizedFiles = new SortedDictionary<string, long>(StringComparer.Ordinal);
+            foreach (var item in suitFiles)
+            {
+                if (string.IsNullOrWhiteSpace(item.RelativePath)) continue;
+                string key = item.RelativePath.Replace('\\', '/').Trim().TrimStart('/').ToLowerInvariant();
+                if (key.StartsWith("./", StringComparison.Ordinal)) key = key.Substring(2);
+                if (key.Length == 0) continue;
+                normalizedFiles[key] = item.Length;
+            }
+            if (normalizedFiles.Count == 0) return 0;
+
+            var normalizedConfig = new SortedDictionary<string, string>(StringComparer.Ordinal);
+            if (configLines != null)
+            {
+                foreach (string raw in configLines)
+                {
+                    if (string.IsNullOrWhiteSpace(raw)) continue;
+                    string line = raw.Trim();
+                    if (line.StartsWith("#", StringComparison.Ordinal) || line.StartsWith("[", StringComparison.Ordinal))
+                        continue;
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string k = line.Substring(0, eq).Trim();
+                    if (!SuitIndexConfigKeys.Contains(k)) continue;
+                    string v = line.Substring(eq + 1).Trim().ToLowerInvariant();
+                    normalizedConfig[k.ToLowerInvariant()] = v;
+                }
+            }
+
+            var payload = new List<string>(normalizedFiles.Count + normalizedConfig.Count + 2) { "ms-v2" };
+            foreach (var kv in normalizedFiles)
+                payload.Add(kv.Key + ":" + kv.Value.ToString(CultureInfo.InvariantCulture));
+            payload.Add("--");
+            foreach (var kv in normalizedConfig)
+                payload.Add(kv.Key + "=" + kv.Value);
+
+            using var sha = System.Security.Cryptography.SHA256.Create();
+            ulong hash = BitConverter.ToUInt64(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(string.Join("\n", payload))), 0);
+            return hash == 0 ? 1UL : hash;
+        }
+
+        internal static bool SuitManifestMatches(ulong peer, ulong normalized, ulong legacy) =>
+            peer != 0 && ((normalized != 0 && peer == normalized) || (legacy != 0 && peer == legacy));
+
+        internal static ulong SelectSuitManifestForHost(bool hostSupportsNormalized, ulong normalized, ulong legacy) =>
+            hostSupportsNormalized ? normalized : legacy;
+
+        internal static string DescribeUnsupportedMoon(string moon, string detail, bool showDetails)
+        {
+            if (!showDetails) return "当前模组星球暂不支持降落后中途观战，请等飞船返回轨道后加入。";
+            string label = string.IsNullOrWhiteSpace(moon) ? "未知" : moon;
+            string reason = string.IsNullOrWhiteSpace(detail) ? "模组场景/动态资源包限制" : detail;
+            return $"当前模组星球暂不支持降落后中途观战。\n星球：{label}\n原因：{reason}\n请等飞船返回轨道后加入。";
+        }
+
         internal static bool CanSpectate(LobbyPhase phase, bool landed, bool leaving, bool leftAutomatically,
             bool loadingLevel, bool wiped, int living, bool compatible) =>
             phase == LobbyPhase.Landed && landed && !leaving && !leftAutomatically && !loadingLevel && !wiped && living > 0 && compatible;
 
         internal static int CrewDeaths(int missing, int observers) => Math.Max(0, missing - observers);
 
-        internal static bool CanReplaceDenial(string reason) =>
-            reason == "Game has already started!" || reason == "Ship has already landed!";
+        internal static bool CanReplaceDenial(string reason, DynamicTransition transition = DynamicTransition.None) =>
+            reason == "Game has already started!"
+            || reason == "Ship has already landed!"
+            || (transition != DynamicTransition.None && reason == "Lobby has been closed!");
+
+        internal static bool IsLobbyCompatVanillaShielded(string modded, string compatJoinable, string vanillaJoinable) =>
+            string.Equals(modded, "true", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(compatJoinable, "true", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(vanillaJoinable, "false", StringComparison.OrdinalIgnoreCase);
+
+        internal static bool HasLobbyCompatJoinableKey(string modded, string compatJoinable) =>
+            string.Equals(modded, "true", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrEmpty(compatJoinable);
 
         internal static string Describe(LobbyPhase phase, string moon, int living, int total, string clock)
         {

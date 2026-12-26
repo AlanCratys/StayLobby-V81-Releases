@@ -9,7 +9,7 @@ dotnet run --project .\tests\Smoke.csproj -c Release
 
 默认读取本机 Steam 游戏与 Gale PURE 的 BepInEx 引用。可用 `-p:GameDir=...`、`-p:BepInExDir=...` 指向其他本机路径。构建输出为 `bin/Release/netstandard2.1/StayLobby.dll`。
 
-本版为 1.2.0。源码标签为 v1.2.0。运行包只含主插件，VoiceOnly 为可选的独立工程。
+本版为 1.2.1。源码标签为 v1.2.1。运行包只含主插件，VoiceOnly 为可选的独立工程。
 
 本次复测时房主与客机都换用新 DLL。仅安装 BepInEx 和 StayLobby 的客机落地后加入，确认“等待船员”消失、抓取提示清除、视角跟随存活船员，回轨和第二局恢复操作。客机日志检查 `observer waiting`、`observer scene ready`、`spectator camera active` 和目标编号。独立房主核对 `host notice` 与弹窗，检查原版客机被拒、连续重试、排队、关闭 `ShowJoinNotifications` 和 LobbyControl 共存。
 

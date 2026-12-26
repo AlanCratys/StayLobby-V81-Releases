@@ -12,7 +12,7 @@
 
 ## 中途观战（实验性，默认关闭）
 
-**只需房主和想中途加入的朋友安装 StayLobby（建议双方使用 1.2.0）。** 已经在船上的队友可以继续玩原版。房主在配置文件的 `[Lobby]` 下将 `EnableLateJoin` 设为 `true`，保留默认的 `AllowMixedLobby = true` 即可。中途加入的朋友无需改设置。开启后，房主会自动记录详细调试日志。兼容端之间会同步观战者语音标识、槽位和连接编号用于绑定，不在该消息内传录音。分享日志前请先脱敏。
+**只需房主和想中途加入的朋友安装 StayLobby（建议双方使用 1.2.1）。** 已经在船上的队友可以继续玩原版。房主在配置文件的 `[Lobby]` 下将 `EnableLateJoin` 设为 `true`，保留默认的 `AllowMixedLobby = true` 即可。中途加入的朋友无需改设置。开启后，房主会自动记录详细调试日志。兼容端之间会同步观战者语音标识、槽位和连接编号用于绑定，不在该消息内传录音。分享日志前请先脱敏。
 
 - **什么时候能加入？** 飞船完全降落后，只要还有船员存活、房间有空位，朋友就能在起飞前加入观战。拉杆起飞、午夜/团灭自动返航、降落加载、轨道跃迁与过场期间均禁止加入。观战会占一个名额，回到轨道后才能操控角色。
 - **谁能听到观战者说话？** 如果大家都装了 StayLobby，阵亡队友可以和观战者聊天，存活队友看不到也听不到观战者。如果队里有原版玩家，观战者的游戏麦克风会暂时静音，阵亡队友也听不到他们。
@@ -24,7 +24,7 @@
 ### 中途加入后会同步什么？
 
 - 先由游戏建立连接和分配槽位，再由 StayLobby 补齐本局状态。新端检查分段回执，缺失时有限重试。切换星球或离开本局后，旧回执失效。
-- 新房主与新客机协商 More Suits 1.5.4 的文件清单和加载设置。无法确认匹配时会限制额外衣架，原版衣架保留。清单只核对文件路径、长度和配置，不保证材质内容一致。旧房主仍使用原有入房标记。
+- 装有 `More_Suits` 时，默认不再隐藏额外衣架皮肤（确保未装本 Mod 但装了 `More_Suits` 的队友也能正常看到与换装）。仅当房主明确要带完全未装 `More_Suits` 的纯原版路人时，可开启 `[Lobby] HideExtraSuitsForUnverifiedClients = true`；开启后按规范化服装清单（与安装器目录名及无关视觉选项解耦）向匹配客机开放额外衣架。旧房主仍使用原有入房标记。
 - 安装端在语音播放对象就绪时重新检查绑定。仅装 MoreCompany 的队友仍可能在其他人离开后遇到原版语音对象报错。房主无法修补其他电脑的本地播放池。
 
 ## 安装与配置
@@ -56,22 +56,25 @@ EnableDebugLogging = false
 | 分组 | 选项 | 作用 |
 |---|---|---|
 | Lobby | AllowMixedLobby | 队里有原版玩家时，仍允许装了 StayLobby 的朋友中途观战。关闭后，有原版玩家在场就不能中途加入 |
+| Lobby | HideExtraSuitsForUnverifiedClients | 默认关闭。开启后在装有 `More_Suits` 时仅对清单一致的兼容端显示额外衣架，防纯原版无服装客机越界报错 |
+| Lobby | ShipItemSaveLimit | 默认 `5000`（范围 `45–5000`）。只升不降解锁飞船物品/废料存档上限（原版为 `45`，设为 `45` 保持原版），不压低其他模组设定的更高上限 |
 | Lobby | ShowLobbyStatus | 在房名前显示当前阶段 |
 | Lobby | ShowJoinDetails | 入房受限时提示星球、存活人数和时间 |
 | Lobby | ShowJoinNotifications | 独立模式下仅向房主显示入房、排队和拒绝提示 |
 | Standalone | EnableQueue | 依次处理入房请求 |
 | Standalone | WaitForSync | 新船员同步完成后才允许拉杆降落 |
 | Standalone | EnableInvites | 恢复降落及回轨后的好友邀请按钮 |
+| Standalone | JoinTimeoutSeconds | 独立模式下单名玩家排队与多阶段同步超时时间（默认 30 秒，范围 10–120 秒） |
 
 使用 LobbyControl 时，排队、同步等待、邀请和入房提示由它管理。
 
 ## English
 
-Keep your Steam lobby visible after landing, show occupied slots in the lobby browser (1.1.0+), automatically block joins during dynamic transitions (landing, takeoff, auto-leave, planet travel, and cutscenes), and reopen the room upon returning to orbit. Only the host needs StayLobby for default features. Friends-only lobbies stay private.
+Keep your Steam lobby visible after landing, show occupied slots in the lobby browser (1.1.0+), automatically block joins during dynamic transitions (landing, takeoff, auto-leave, planet travel, and cutscenes), unlock the vanilla 45-item ship save limit (`[Lobby] ShipItemSaveLimit`, default `5000`, set `45` for vanilla), and reopen the room upon returning to orbit. Only the host needs StayLobby for default features. Friends-only lobbies stay private.
 
-**Experimental late spectating is off by default.** Only the host and friends joining after landing need StayLobby (1.2.0 recommended on both ends). Crew already aboard can play vanilla. Set `EnableLateJoin = true` under `[Lobby]` and keep `AllowMixedLobby = true`. Spectators take up a slot and become playable in orbit. In mixed lobbies, spectators cannot transmit in-game voice, even to dead crew. Vanilla players receive the updated roster in orbit.
+**Experimental late spectating is off by default.** Only the host and friends joining after landing need StayLobby (1.2.1 recommended on both ends). Crew already aboard can play vanilla. Set `EnableLateJoin = true` under `[Lobby]` and keep `AllowMixedLobby = true`. Spectators take up a slot and become playable in orbit. In mixed lobbies, spectators cannot transmit in-game voice, even to dead crew. Vanilla players receive the updated roster in orbit.
 
-After the game assigns a slot, StayLobby fills in missing round state. New peers acknowledge snapshot sections and retry missing data a limited number of times. With More Suits 1.5.4, new peers compare file paths, sizes and configuration before showing extra suit racks. This does not verify texture contents. Older hosts receive the legacy join marker.
+After the game assigns a slot, StayLobby fills in missing round state. New peers acknowledge snapshot sections and retry missing data a limited number of times. With `More_Suits`, extra suit racks remain visible by default so teammates running `More_Suits` without StayLobby can still see and sync suits; hosts inviting strictly unmodded vanilla peers can opt into `[Lobby] HideExtraSuitsForUnverifiedClients = true`, which matches normalized suit manifests independent of mod-manager folder layout. Older hosts receive the legacy join marker.
 
 Six local V81 instances simulated a lobby over LAN, including three queued spectators, reconnects, wipe penalties and next-day auto-departure. One crew client ran only MoreCompany alongside the test harness. Public Steam sessions, live microphones and fully unmodded clients remain unverified.
 
@@ -89,4 +92,4 @@ Enabling late spectating automatically turns on local debug logs in `BepInEx/Log
 
 来源与授权见 `NOTICE.md` 和 `LICENSE`。AI-assisted development, testing, icon design and documentation.
 
-[完整对应源码与构建说明 · Corresponding source and build files · v1.2.0](https://github.com/AlanCratys/StayLobby-V81-Releases/tree/v1.2.0)
+[完整对应源码与构建说明 · Corresponding source and build files · v1.2.1](https://github.com/AlanCratys/StayLobby-V81-Releases/tree/v1.2.1)

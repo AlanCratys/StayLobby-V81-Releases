@@ -37,10 +37,11 @@ namespace StayLobby
             if (!__instance.IsHost || __0 == NetworkManager.ServerClientId) return true;
             var transition = LobbyPatches.GetTransition(__instance);
             bool reserved = pending.ContainsKey(__0);
+            string moonBlockReason = null;
             if (transition == DynamicTransition.None)
             {
                 if (!reserved && !LobbyPatches.InRound(__instance)) return true;
-                if (reserved && LobbyPatches.CanSpectate(__instance, __0))
+                if (reserved && LobbyPatches.CanSpectate(__instance, __0, out moonBlockReason))
                 {
                     Plugin.DebugLog($"spectator arrived client={__0}");
                     return true;
@@ -55,9 +56,9 @@ namespace StayLobby
             {
                 int before = manager.connectedPlayers;
                 manager.connectedPlayers = LobbyStatus.RollbackConnectedPlayers(before, __instance.ClientPlayerList.Count);
-                Plugin.DebugLog($"rejected arrival client={__0}, transition={transition}, reserved={reserved}, connectedPlayers={before}->{manager.connectedPlayers}, roster={__instance.ClientPlayerList.Count}");
+                Plugin.DebugLog($"rejected arrival client={__0}, transition={transition}, reserved={reserved}, moonBlock={moonBlockReason}, connectedPlayers={before}->{manager.connectedPlayers}, roster={__instance.ClientPlayerList.Count}");
             }
-            NetworkManager.Singleton?.DisconnectClient(__0, LobbyPatches.ArrivalRejectionReason(__instance));
+            NetworkManager.Singleton?.DisconnectClient(__0, LobbyPatches.ArrivalRejectionReason(__instance, moonBlockReason));
             return false;
         }
 
@@ -115,11 +116,17 @@ namespace StayLobby
 
         [HarmonyPostfix, HarmonyPriority(Priority.Last)]
         [HarmonyPatch(typeof(StartOfRound), "OnPlayerConnectedClientRpc")]
-        private static void ApplyRoster(StartOfRound __instance, ulong __0,
+        private static void ApplyRoster(StartOfRound __instance, ulong __0, int __3,
             (Slot[] Slots, float Time, LevelWeatherType Weather) __state)
         {
             var slots = __state.Slots;
-            if (slots == null) return;
+            if (slots == null)
+            {
+                if (__instance.IsHost && __instance.inShipPhase && __0 != NetworkManager.ServerClientId
+                    && !IsObserver(__3) && (!Settings.EnableQueue.Value || LobbyControlAdapter.OwnsApproval()))
+                    WorldSync.SyncOrbitJoin(__instance, __3, __0);
+                return;
+            }
             ReleaseAll();
             __instance.livingPlayers = slots.Count(slot => slot == Slot.Alive);
             for (int index = 0; index < slots.Length; index++)
@@ -131,6 +138,7 @@ namespace StayLobby
                 if (slot == Slot.Observer) observers.Add(index, new ObserverPresence(player));
                 if (slot == Slot.Dead) player.DisablePlayerModel(player.gameObject, false, false);
             }
+            if (observers.Count > 0) hadObservers = true;
             if (__0 != NetworkManager.Singleton.LocalClientId) BindVision(__instance);
             else if (__instance.currentLevel)
             {
@@ -365,7 +373,7 @@ namespace StayLobby
             manager.startRoomSpecialBounds = GameObject.FindGameObjectWithTag("SpecialStartRoomBounds")?.GetComponent<Collider>();
             if (round.currentLevel.spawnEnemiesAndScrap)
             {
-                manager.dungeonGenerator = UnityEngine.Object.FindObjectOfType<DunGen.RuntimeDungeon>();
+                manager.dungeonGenerator = UnityEngine.Object.FindFirstObjectByType<DunGen.RuntimeDungeon>();
                 if (!manager.dungeonGenerator) throw new InvalidOperationException("Missing runtime dungeon");
                 var generator = manager.dungeonGenerator.Generator;
                 bool asyncGeneration = generator.GenerateAsynchronously;
@@ -488,6 +496,7 @@ namespace StayLobby
         private static float nextPublish;
         private static int publishAttempts;
         private static bool repairLocal;
+        private static bool hadObservers;
 
         // VoiceChatTrackingStart skips the owner's announcement if the roster already
         // marked it dead. Only the owner can re-announce its own Dissonance identity.
@@ -521,7 +530,7 @@ namespace StayLobby
         // order. Match the current owner against Dissonance before asking V81 to bind.
         private static void QueueVoiceCheck()
         {
-            if (!Settings.EnableLateJoin.Value && !repairLocal && observers.Count == 0) return;
+            if (observers.Count == 0 && !repairLocal && !hadObservers) return;
             float now = Time.unscaledTime;
             if (checkVoiceUntil <= now) checkVoiceAt = now + 0.2f;
             checkVoiceUntil = now + 6f;
@@ -533,7 +542,12 @@ namespace StayLobby
         private static void CheckVoice(StartOfRound round)
         {
             float now = Time.unscaledTime;
-            if (now >= checkVoiceUntil || now < checkVoiceAt || !round.voiceChatModule || round.allPlayerScripts == null) return;
+            if (now >= checkVoiceUntil)
+            {
+                if (observers.Count == 0) hadObservers = false;
+                return;
+            }
+            if (now < checkVoiceAt || !round.voiceChatModule || round.allPlayerScripts == null) return;
             checkVoiceAt = now + 0.5f;
             CheckLocalVoice(round, now);
             foreach (var player in round.allPlayerScripts)
@@ -593,13 +607,17 @@ namespace StayLobby
 
         private static void SyncObserverVoices(StartOfRound round)
         {
-            if (syncingVoice || !round) return;
+            if (syncingVoice || !round || !round.voiceChatModule || round.allPlayerScripts == null) return;
             syncingVoice = true;
             try
             {
                 Plugin.DebugLog("binding late observer voice playback objects");
                 round.RefreshPlayerVoicePlaybackObjects();
                 round.UpdatePlayerVoiceEffects();
+            }
+            catch (Exception error)
+            {
+                Plugin.Log.LogWarning($"observer voice refresh skipped: {error.Message}");
             }
             finally
             {
@@ -770,6 +788,7 @@ namespace StayLobby
             RestoreOrbitLight(shadowScene);
             checkVoiceAt = checkVoiceUntil = nextPublish = 0;
             repairLocal = false;
+            hadObservers = false;
             voiceHints.Clear();
             WorldSync.Reset();
             MixedLobby.Reset();

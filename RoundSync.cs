@@ -232,7 +232,7 @@ namespace StayLobby
             var bytes = new byte[size];
             reader.ReadBytesSafe(ref bytes, size);
             var s = RoundSnapshot.Decode(bytes);
-            if (!s.Matches(r.currentLevelID, r.randomMapSeed, t.effects?.Length ?? 0))
+            if (!s.Matches(r.currentLevelID, r.randomMapSeed))
             {
                 Plugin.Log.LogWarning("ignored mismatched round snapshot");
                 return false;
@@ -333,11 +333,14 @@ namespace StayLobby
                 var definitions = r.currentLevel.randomWeathers;
                 var definition = definitions == null ? null : Array.Find(definitions, x => x != null && x.weatherType == t.currentLevelWeather);
                 if (definition != null) t.SetWeatherBasedOnVariables(definition);
-                var effect = t.effects[s.Weather];
-                if (effect != null)
+                if (t.effects != null && s.HasWeatherEffect(t.effects.Length))
                 {
-                    effect.effectEnabled = !target || !target.isInsideFactory;
-                    if (effect.effectPermanentObject) effect.effectPermanentObject.SetActive(true);
+                    var effect = t.effects[s.Weather];
+                    if (effect != null)
+                    {
+                        effect.effectEnabled = !target || !target.isInsideFactory;
+                        if (effect.effectPermanentObject) effect.effectPermanentObject.SetActive(true);
+                    }
                 }
             }
             if (target) local.SetSpectatedPlayerEffects(false);

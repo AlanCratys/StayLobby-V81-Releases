@@ -19,10 +19,34 @@ namespace StayLobby
         private const byte PartMsg = 5;
         private const byte ReceiptMsg = 6;
         private const byte VoiceMsg = 7;
+        private const byte OrbitSyncMsg = 8;
+
+        internal static void SyncOrbitJoin(StartOfRound round, int slot, ulong owner)
+        {
+            if (!round || !round.IsHost || !round.inShipPhase || Spectators.IsObserver(slot)) return;
+            StandaloneNetworkHardening.ResetOrbitSlot(round, slot, owner == NetworkManager.ServerClientId);
+            try { round.mapScreen?.SyncOrderOfRadarBoostersInList(); }
+            catch (Exception e) { Plugin.Log.LogWarning($"orbit radar sync skipped: {e.Message}"); }
+
+            EnsureRegistered();
+            var net = NetworkManager.Singleton;
+            if (registeredManager == null || net?.CustomMessagingManager == null) return;
+            using var writer = new FastBufferWriter(24, Allocator.Temp);
+            writer.WriteValueSafe(OrbitSyncMsg);
+            writer.WriteValueSafe(slot);
+            writer.WriteValueSafe(owner);
+            foreach (var id in round.ClientPlayerList.Keys)
+            {
+                if (id == NetworkManager.ServerClientId || !LobbyPatches.CanReadRoster(id)) continue;
+                net.CustomMessagingManager.SendNamedMessage(Channel, id, writer, NetworkDelivery.ReliableSequenced);
+            }
+            Plugin.DebugLog($"sent orbit join sync slot={slot}, owner={owner}");
+        }
 
         internal static void PublishVoice(StartOfRound round, int slot, ulong owner, string name)
         {
-            if (!round.IsHost || !registered || NetworkManager.Singleton?.CustomMessagingManager == null) return;
+            EnsureRegistered();
+            if (!round.IsHost || registeredManager == null || NetworkManager.Singleton?.CustomMessagingManager == null) return;
             using var writer = new FastBufferWriter(160, Allocator.Temp);
             writer.WriteValueSafe(VoiceMsg);
             writer.WriteValueSafe(slot);
@@ -36,34 +60,40 @@ namespace StayLobby
         }
         private static readonly FieldInfo doorLockOpenedField = AccessTools.Field(typeof(DoorLock), "isDoorOpened");
         private static readonly FieldInfo bigDoorOpenField = AccessTools.Field(typeof(TerminalAccessibleObject), "isDoorOpen");
-        private static bool registered;
+        private static CustomMessagingManager registeredManager;
+
+        [HarmonyPostfix, HarmonyPatch(typeof(NetworkManager), "Initialize")]
+        private static void OnNetworkInit() => EnsureRegistered();
 
         [HarmonyPostfix, HarmonyPatch(typeof(StartOfRound), "Start")]
         private static void OnRoundStart() => EnsureRegistered();
 
+        [HarmonyPrefix, HarmonyPatch(typeof(GameNetworkManager), "SetInstanceValuesBackToDefault")]
+        private static void OnSessionReset() => Reset();
+
         internal static void EnsureRegistered()
         {
-            if (registered) return;
             var messaging = NetworkManager.Singleton?.CustomMessagingManager;
-            if (messaging == null) return;
+            if (messaging == null || ReferenceEquals(registeredManager, messaging)) return;
             messaging.RegisterNamedMessageHandler(Channel, OnMessage);
-            registered = true;
+            registeredManager = messaging;
             Plugin.DebugLog("world sync channel registered");
         }
 
         internal static void Reset()
         {
             ClearRound();
-            if (!registered) return;
+            var previous = registeredManager;
+            registeredManager = null;
+            if (previous == null) return;
             try
             {
-                NetworkManager.Singleton?.CustomMessagingManager?.UnregisterNamedMessageHandler(Channel);
+                previous.UnregisterNamedMessageHandler(Channel);
             }
             catch
             {
                 // NetworkManager may already be tearing down.
             }
-            registered = false;
         }
 
         internal static void RequestSnapshot(bool includeRound = true)
@@ -71,7 +101,7 @@ namespace StayLobby
             var manager = NetworkManager.Singleton;
             if (manager == null || manager.IsHost || !manager.IsClient) return;
             EnsureRegistered();
-            if (!registered) return;
+            if (registeredManager == null) return;
             if (includeRound)
             {
                 var r = StartOfRound.Instance;
@@ -117,6 +147,22 @@ namespace StayLobby
                     reader.ReadValueSafe(out ulong owner);
                     reader.ReadValueSafe(out FixedString128Bytes name);
                     Spectators.ReceiveVoice(slot, owner, name.ToString());
+                }
+                else if (kind == OrbitSyncMsg)
+                {
+                    if (senderClientId != NetworkManager.ServerClientId || NetworkManager.Singleton.IsServer) return;
+                    reader.ReadValueSafe(out int slot);
+                    reader.ReadValueSafe(out ulong owner);
+                    var r = StartOfRound.Instance;
+                    if (!r || !r.inShipPhase || Spectators.IsObserver(slot)) return;
+                    if (r.ClientPlayerList.TryGetValue(owner, out int current) && current == slot)
+                    {
+                        bool isLocal = owner == NetworkManager.Singleton.LocalClientId;
+                        StandaloneNetworkHardening.ResetOrbitSlot(r, slot, isLocal);
+                    }
+                    try { r.mapScreen?.SyncOrderOfRadarBoostersInList(); }
+                    catch (Exception e) { Plugin.Log.LogWarning($"client orbit radar sync skipped: {e.Message}"); }
+                    Plugin.DebugLog($"applied orbit join sync slot={slot}, owner={owner}");
                 }
                 else if (kind == RequestSnapshotMsg)
                 {
@@ -172,17 +218,18 @@ namespace StayLobby
                 !round.ClientPlayerList.TryGetValue(senderClientId, out int slot)) return;
             if (!Landed(round) || !Spectators.IsObserver(slot)) return;
             StandaloneLobby.CompleteIfActive(senderClientId);
+            LobbyControlAdapter.CompleteObserverCheckpoints(senderClientId);
             if (serial != 0) sentSerials[senderClientId] = serial;
             if (version == RoundSnapshot.Version && (parts & Part.Round) != 0)
                 TrySync("send round", () => SendRound(round, manager, senderClientId, positions, serial));
             if ((parts & Part.Crew) != 0) TrySync("send crew", () => SendCrew(round, manager, senderClientId, serial));
             if ((parts & Part.Scrap) != 0) TrySync("send scrap", () => SendScrap(round, manager, senderClientId, serial));
             if ((parts & Part.Doors) == 0) return;
-            var shipDoor = UnityEngine.Object.FindObjectOfType<HangarShipDoor>();
+            var shipDoor = UnityEngine.Object.FindFirstObjectByType<HangarShipDoor>();
             bool hangarClosed = round.hangarDoorsClosed;
             float doorPower = shipDoor ? shipDoor.doorPower : 1f;
 
-            var allLocks = UnityEngine.Object.FindObjectsOfType<DoorLock>();
+            var allLocks = UnityEngine.Object.FindObjectsByType<DoorLock>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
             var lockEntries = new List<(ulong netId, Vector3 pos, byte flags)>(allLocks.Length);
             for (int i = 0; i < allLocks.Length; i++)
             {
@@ -194,7 +241,7 @@ namespace StayLobby
                 lockEntries.Add((netId, door.transform.position, flags));
             }
 
-            var allBig = UnityEngine.Object.FindObjectsOfType<TerminalAccessibleObject>();
+            var allBig = UnityEngine.Object.FindObjectsByType<TerminalAccessibleObject>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
             var bigEntries = new List<(string code, Vector3 pos, bool open)>();
             for (int i = 0; i < allBig.Length; i++)
             {
@@ -205,7 +252,7 @@ namespace StayLobby
             }
 
             int initialCapacity = 64 + lockEntries.Count * 24 + bigEntries.Count * 32;
-            using var writer = new FastBufferWriter(initialCapacity, Allocator.Temp, 65536);
+            using var writer = new FastBufferWriter(initialCapacity, Allocator.Temp, 1048576);
             WriteKind(writer, round, serial, Part.Doors, SnapshotMsg);
             writer.WriteValueSafe(hangarClosed);
             writer.WriteValueSafe(doorPower);
@@ -241,7 +288,7 @@ namespace StayLobby
             reader.ReadValueSafe(out float doorPower);
 
             round.hangarDoorsClosed = hangarClosed;
-            var shipDoor = UnityEngine.Object.FindObjectOfType<HangarShipDoor>();
+            var shipDoor = UnityEngine.Object.FindFirstObjectByType<HangarShipDoor>();
             if (shipDoor)
             {
                 shipDoor.doorPower = doorPower;
@@ -249,7 +296,7 @@ namespace StayLobby
             }
 
             reader.ReadValueSafe(out int lockCount);
-            var localLocks = UnityEngine.Object.FindObjectsOfType<DoorLock>();
+            var localLocks = UnityEngine.Object.FindObjectsByType<DoorLock>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
             var lockByNetId = new Dictionary<ulong, DoorLock>(localLocks.Length);
             for (int i = 0; i < localLocks.Length; i++)
             {
@@ -296,7 +343,7 @@ namespace StayLobby
             }
 
             reader.ReadValueSafe(out int bigCount);
-            var localBig = UnityEngine.Object.FindObjectsOfType<TerminalAccessibleObject>();
+            var localBig = UnityEngine.Object.FindObjectsByType<TerminalAccessibleObject>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
             var bigByCode = new Dictionary<string, TerminalAccessibleObject>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < localBig.Length; i++)
             {

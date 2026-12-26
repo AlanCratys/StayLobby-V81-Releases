@@ -12,11 +12,11 @@ AI-assisted tools were used for code, testing, documentation and icon generation
 
 ALAN_TEAM contributed the V81 adaptation and optimizations. The GPL-3.0-only license in this package covers the current V81 implementation and package icon. The original StayLobby archive served as a behavior reference. The original archive, original binary, game assemblies, BepInEx, Steamworks, and Harmony are not redistributed.
 
-## 1.2.0 · 2026-12-20
+## 1.2.1 · 2026-12-26
 
-ALAN_TEAM updated late-join state recovery, compatibility negotiation, admission timing, native voice bindings and spectator settlement. The client uses the game's voice identity to reconnect playback. Compatible peers can receive the spectator's voice identifier, owner and slot. These messages do not contain microphone audio. Detailed diagnostics include session identifiers and game state. Review logs before sharing.
+ALAN_TEAM added opt-in suit-rack visibility protection (`HideExtraSuitsForUnverifiedClients`, default off) with normalized `More_Suits` manifest matching and `1.2.0` backward compatibility, added monotonic ship save capacity unlock (`ShipItemSaveLimit`, default `5000`, `45` for vanilla), fixed cross-session `WorldSync` channel registration, consolidated network hardening and multi-checkpoint join synchronization, improved `LobbyControl` / `LobbyCompatibility` / `LethalPerformance` interop, and replaced AppDomain scans with direct assembly lookups.
 
-对应修改包括中途观战状态补发、能力协商、排队、语音绑定与结算。兼容端会收到观战者的语音标识、连接编号和槽位，绑定消息不含录音。共享日志前请清除个人信息。
+对应修改包括新增默认关闭的 `More_Suits` 额外衣架隐藏保护开关与规范化清单匹配（双向兼容 `1.2.0`）、零冲突解锁飞船 45 废料存档上限（`ShipItemSaveLimit`）、修复 `WorldSync` 跨会话陈旧注册、合入网络与多阶段入房同步加固、强化 `LobbyControl` / `LobbyCompatibility` / `LethalPerformance` 兼容以及 O(1) 反射查找优化。
 
-Corresponding source for 1.2.0 (free download via Code → Download ZIP)
-https://github.com/AlanCratys/StayLobby-V81-Releases/tree/v1.2.0
+Corresponding source for 1.2.1 (free download via Code → Download ZIP)
+https://github.com/AlanCratys/StayLobby-V81-Releases/tree/v1.2.1

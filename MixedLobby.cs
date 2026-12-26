@@ -17,7 +17,8 @@ namespace StayLobby
         private const string CosmeticMessage = "MC_CL_ReceiveCosmetics";
         private static readonly Dictionary<ulong, (byte[] Bytes, NetworkDelivery Delivery)> pendingCosmetics = new();
         private static bool MoreCompany114 => BepInEx.Bootstrap.Chainloader.PluginInfos
-            .TryGetValue("me.swipez.melonloader.morecompany", out var mc) && mc.Metadata.Version.ToString() == "1.14.0";
+            .TryGetValue("me.swipez.melonloader.morecompany", out var mc)
+            && mc.Metadata.Version.Major == 1 && mc.Metadata.Version.Minor >= 14;
         private static readonly MethodInfo sendRoster = AccessTools.Method(typeof(StartOfRound), "OnPlayerConnectedClientRpc");
         private static readonly MethodInfo sendNames = AccessTools.Method(typeof(PlayerControllerB), "SendNewPlayerValuesClientRpc");
         private static ulong[] orbitRecipients;
@@ -32,8 +33,7 @@ namespace StayLobby
         [HarmonyPatch(typeof(StartOfRound), "Start")]
         private static void CaptureBaseSuits(StartOfRound __instance)
         {
-            if (!BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue("x753.More_Suits", out var mod)
-                || mod.Metadata.Version.ToString() != "1.5.4") return;
+            if (!BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey("x753.More_Suits")) return;
             var list = __instance.unlockablesList;
             if (!list || list == baseList || list.unlockables == null) return;
             baseList = list;
@@ -45,11 +45,36 @@ namespace StayLobby
         {
             if (manifest.HasValue) return manifest.Value;
             manifest = 0;
+            if (!BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey("x753.More_Suits")) return 0;
+            try
+            {
+                // Normalize suit files relative to each moresuits directory so different mod
+                // managers (Gale/r2modman/manual) and unrelated visual config options still match.
+                var root = BepInEx.Paths.PluginPath;
+                var files = new List<(string RelativePath, long Length)>();
+                foreach (var dir in System.IO.Directory.GetDirectories(root, "moresuits", System.IO.SearchOption.AllDirectories))
+                    foreach (var file in System.IO.Directory.GetFiles(dir, "*", System.IO.SearchOption.AllDirectories))
+                        files.Add((System.IO.Path.GetRelativePath(dir, file), new System.IO.FileInfo(file).Length));
+                string cfgPath = System.IO.Path.Combine(BepInEx.Paths.ConfigPath, "x753.More_Suits.cfg");
+                IEnumerable<string> cfgLines = System.IO.File.Exists(cfgPath)
+                    ? System.IO.File.ReadLines(cfgPath)
+                    : Array.Empty<string>();
+                manifest = LobbyStatus.ComputeNormalizedSuitManifest(files, cfgLines);
+            }
+            catch (Exception ex) { Plugin.Log.LogWarning("Suit manifest unavailable: " + ex.Message); }
+            return manifest.Value;
+        }
+
+        private static ulong? legacyManifest;
+        // Exact 1.2.0 manifest formula kept for bidirectional backward compatibility with 1.2.0 peers.
+        internal static ulong LegacySuitManifest()
+        {
+            if (legacyManifest.HasValue) return legacyManifest.Value;
+            legacyManifest = 0;
             if (!BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue("x753.More_Suits", out var mod)
                 || mod.Metadata.Version.ToString() != "1.5.4") return 0;
             try
             {
-                // File order and configuration can change the numeric unlockable indices.
                 var root = BepInEx.Paths.PluginPath;
                 var inputs = new List<string> { mod.Metadata.Version.ToString() };
                 foreach (var dir in System.IO.Directory.GetDirectories(root, "moresuits", System.IO.SearchOption.AllDirectories))
@@ -57,17 +82,24 @@ namespace StayLobby
                         inputs.Add(System.IO.Path.GetRelativePath(root, file).Replace('\\', '/') + ":" +
                             new System.IO.FileInfo(file).Length);
                 if (inputs.Count == 1) return 0;
-                inputs.AddRange(System.IO.File.ReadLines(System.IO.Path.Combine(BepInEx.Paths.ConfigPath, "x753.More_Suits.cfg"))
-                    .Where(line => !line.StartsWith("#") && line.Contains("=")));
+                string cfgPath = System.IO.Path.Combine(BepInEx.Paths.ConfigPath, "x753.More_Suits.cfg");
+                if (System.IO.File.Exists(cfgPath))
+                    inputs.AddRange(System.IO.File.ReadLines(cfgPath)
+                        .Where(line => !line.StartsWith("#") && line.Contains("=")));
                 using var sha = System.Security.Cryptography.SHA256.Create();
-                manifest = BitConverter.ToUInt64(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(string.Join("\n", inputs))), 0);
+                legacyManifest = BitConverter.ToUInt64(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(string.Join("\n", inputs))), 0);
             }
-            catch (Exception ex) { Plugin.Log.LogWarning("Suit manifest unavailable: " + ex.Message); }
-            return manifest.Value;
+            catch (Exception ex) { Plugin.Log.LogWarning("Legacy suit manifest unavailable: " + ex.Message); }
+            return legacyManifest.Value;
         }
 
         internal static void ProtectSuitRack()
         {
+            if (!Settings.HideExtraSuitsForUnverifiedClients.Value)
+            {
+                RestoreSuitRack();
+                return;
+            }
             var round = StartOfRound.Instance;
             if (!Settings.EnableLateJoin.Value || !Settings.AllowMixedLobby.Value || !round ||
                 !round.IsHost || !baseList || baseList != round.unlockablesList || originalCount <= 0) return;
@@ -84,6 +116,36 @@ namespace StayLobby
                 guarded++;
             }
             Plugin.DebugLog($"mixed lobby: base unlockables={originalCount} extra suit guards={guarded}");
+        }
+
+        internal static void RestoreSuitRack()
+        {
+            var round = StartOfRound.Instance;
+            var net = NetworkManager.Singleton;
+            if (!round || !round.IsHost || !net) return;
+            int restored = 0;
+            foreach (var suit in UnityEngine.Object.FindObjectsByType<UnlockableSuit>(UnityEngine.FindObjectsSortMode.None))
+            {
+                if (!suit || !suit.IsSpawned) continue;
+                var obj = suit.NetworkObject;
+                if (obj == null || obj.CheckObjectVisibility != LobbyPatches.CanReadSuits) continue;
+                obj.CheckObjectVisibility = null;
+                foreach (ulong id in net.ConnectedClientsIds)
+                {
+                    if (id == NetworkManager.ServerClientId || obj.IsNetworkVisibleTo(id)) continue;
+                    try { obj.NetworkShow(id); }
+                    catch (Exception e) { Plugin.DebugLog($"suit restore show skipped client={id}: {e.Message}"); }
+                }
+                restored++;
+            }
+            if (restored > 0)
+                Plugin.DebugLog($"mixed lobby: restored extra suit rack visibility count={restored}");
+        }
+
+        internal static void SyncSuitRackProtection()
+        {
+            if (!Settings.HideExtraSuitsForUnverifiedClients.Value)
+                RestoreSuitRack();
         }
 
         internal static void Reset()
@@ -225,7 +287,7 @@ namespace StayLobby
                 var ids = Enumerable.Repeat(999UL, players.Length).ToArray();
                 foreach (var pair in roster) ids[pair.Value] = pair.Key;
                 var clock = TimeOfDay.Instance;
-                var terminal = UnityEngine.Object.FindObjectOfType<Terminal>();
+                var terminal = UnityEngine.Object.FindFirstObjectByType<Terminal>();
                 orbitRecipients = recipients;
                 foreach (ulong id in deferred.ToArray())
                 {

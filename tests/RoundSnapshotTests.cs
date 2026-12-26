@@ -125,6 +125,12 @@ internal static class RoundSnapshotTests
         Reject(host.Encode());
         var noWeather = new RoundSnapshot { Weather = -1, Power = true };
         Assert(RoundSnapshot.Decode(noWeather.Encode()).Matches(0,0,0), "clear weather without effects");
+        Assert(!noWeather.HasWeatherEffect(6), "clear weather has no effect index");
+        var moddedWeather = new RoundSnapshot { Level = 8, Seed = 12345, Weather = 42, Power = true };
+        var decodedModWeather = RoundSnapshot.Decode(moddedWeather.Encode());
+        Assert(decodedModWeather.Matches(8, 12345) && !decodedModWeather.HasWeatherEffect(6)
+            && !decodedModWeather.Matches(8, 12345, 6), "extended mod weather accepted without effect overflow");
+        Assert(client.HasWeatherEffect(6) && !client.HasWeatherEffect(3), "vanilla weather effect bounds");
         for (ulong i = 0; i < 255; i++) noWeather.Zones.Add(i, (byte)(i % 8));
         Assert(RoundSnapshot.Decode(noWeather.Encode()).Zones.Count == 255, "expanded lobby");
         for (ulong i = 0; i < 255; i++) noWeather.Positions.Add(i, (i, -219.5f, 65.9f));

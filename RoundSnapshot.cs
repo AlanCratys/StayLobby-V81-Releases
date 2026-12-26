@@ -174,7 +174,13 @@ namespace StayLobby
             return state;
         }
 
+        internal bool Matches(int level, int seed) =>
+            Level == level && Seed == seed && Weather >= -1;
+
+        internal bool HasWeatherEffect(int effectCount) =>
+            Weather >= 0 && Weather < effectCount;
+
         internal bool Matches(int level, int seed, int effectCount) =>
-            Level == level && Seed == seed && Weather >= -1 && Weather < effectCount;
+            Matches(level, seed) && (Weather == -1 || HasWeatherEffect(effectCount));
     }
 }

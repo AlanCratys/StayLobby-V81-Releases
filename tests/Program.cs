@@ -97,8 +97,17 @@ Check(mixed && time == 123.5f && decoded.SequenceEqual(roles) && packet.Sequence
 Check(LobbyStatus.CrewDeaths(3, 2) == 1 && LobbyStatus.CrewDeaths(2, 2) == 0, "observer penalty exclusion");
 Check(LobbyStatus.CanReplaceDenial("Game has already started!"), "V81 phase denial");
 Check(LobbyStatus.CanReplaceDenial("Ship has already landed!"), "alternate phase denial");
-foreach (var reason in new[] { null, "", "Lobby is full!", "Game version mismatch!", "You cannot rejoin after being kicked.", "The host was not accepting connections." })
-    Check(!LobbyStatus.CanReplaceDenial(reason), "preserve native or mod refusal: " + reason);
+Check(!LobbyStatus.CanReplaceDenial("Lobby has been closed!"), "preserve manual LobbyControl close when not transitioning");
+Check(LobbyStatus.CanReplaceDenial("Lobby has been closed!", DynamicTransition.Landing), "replace LobbyControl close during landing transition");
+Check(LobbyStatus.CanReplaceDenial("Lobby has been closed!", DynamicTransition.Returning), "replace LobbyControl close during return transition");
+foreach (var reason in new[] { null, "", "Lobby is full!", "Game version mismatch!", "You cannot rejoin after being kicked.", "The host was not accepting connections.", "<size=12><color=red>Password Protection:<color=white>\nYou have entered an incorrect password." })
+    Check(!LobbyStatus.CanReplaceDenial(reason) && !LobbyStatus.CanReplaceDenial(reason, DynamicTransition.Landing), "preserve native or mod refusal: " + reason);
+
+Check(LobbyStatus.IsLobbyCompatVanillaShielded("true", "true", "false"), "LobbyCompatibility vanilla shield active");
+Check(!LobbyStatus.IsLobbyCompatVanillaShielded("true", "true", "true"), "LobbyCompatibility without vanilla shield");
+Check(!LobbyStatus.IsLobbyCompatVanillaShielded("", "true", "false"), "non-modded lobby not shielded");
+Check(LobbyStatus.HasLobbyCompatJoinableKey("true", "true") && LobbyStatus.HasLobbyCompatJoinableKey("true", "false"), "LobbyCompatibility _joinable key present");
+Check(!LobbyStatus.HasLobbyCompatJoinableKey("true", "") && !LobbyStatus.HasLobbyCompatJoinableKey("", "true"), "LobbyCompatibility _joinable absent");
 
 Check(LobbyStatus.Clock(0f, 18) == "06:00", "clock start");
 Check(LobbyStatus.Clock(0.25f, 18) == "10:30", "morning");
@@ -160,5 +169,91 @@ queue.Remove(5);
 Check(!queue.Busy, "triple complete");
 Check(LobbyStatus.CrewDeaths(6, 3) == 3 && LobbyStatus.CrewDeaths(5, 3) == 2 &&
     LobbyStatus.CrewDeaths(3, 3) == 0, "observer exclusions on wipe, partial loss and safe return");
+
+// P0/P1 additions: timeout clamping, mod-moon denial messaging, and multi-checkpoint JoinQueue.
+Check(LobbyStatus.ClampJoinTimeout(-5) == 10 && LobbyStatus.ClampJoinTimeout(0) == 10 && LobbyStatus.ClampJoinTimeout(9) == 10, "timeout lower clamp");
+Check(LobbyStatus.ClampJoinTimeout(10) == 10 && LobbyStatus.ClampJoinTimeout(30) == 30 && LobbyStatus.ClampJoinTimeout(120) == 120, "timeout valid range");
+Check(LobbyStatus.ClampJoinTimeout(121) == 120 && LobbyStatus.ClampJoinTimeout(999) == 120, "timeout upper clamp");
+Check(LobbyStatus.ClampShipItemSaveLimit(0) == 45 && LobbyStatus.ClampShipItemSaveLimit(44) == 45, "ship save cap lower clamp");
+Check(LobbyStatus.ClampShipItemSaveLimit(999) == 999 && LobbyStatus.ClampShipItemSaveLimit(5000) == 5000 && LobbyStatus.ClampShipItemSaveLimit(99999) == 5000, "ship save cap upper clamp");
+Check(LobbyStatus.ResolveShipItemCapacity(45, 5000) == 5000, "unlock vanilla 45 ship item save limit");
+Check(LobbyStatus.ResolveShipItemCapacity(45, 45) == 45, "vanilla 45 config keeps vanilla cap");
+Check(LobbyStatus.ResolveShipItemCapacity(9999, 5000) == 9999, "never lower higher cap set by another mod");
+
+string moonBrief = LobbyStatus.DescribeUnsupportedMoon("13 Asteroid", "LLL bundle", false);
+Check(moonBrief.Contains("模组星球") && !moonBrief.Contains("13 Asteroid"), "brief unsupported moon denial");
+string moonDetail = LobbyStatus.DescribeUnsupportedMoon("13 Asteroid", "DawnLib 热载", true);
+Check(moonDetail.Contains("13 Asteroid") && moonDetail.Contains("DawnLib 热载"), "detailed unsupported moon denial");
+string moonFallback = LobbyStatus.DescribeUnsupportedMoon("", "", true);
+Check(moonFallback.Contains("未知") && moonFallback.Contains("返回轨道"), "fallback unsupported moon denial");
+
+var staged = new JoinQueue<string> { TimeoutSeconds = 60 };
+Check(staged.TimeoutSeconds == 60, "custom queue timeout");
+staged.TimeoutSeconds = 5;
+Check(staged.TimeoutSeconds == 10, "queue timeout clamped min");
+staged.TimeoutSeconds = 60;
+Check(staged.Enqueue(100, "orbit-steam", 100f) && staged.TryTake(100f, out var sId, out _, out var sExp) && sId == 100 && !sExp, "admit staged orbit client");
+staged.SetActiveRequiredStages(100, SyncStage.OrbitSteam, SyncStage.HeldObjects | SyncStage.PlayerValues);
+Check(!staged.MarkStage(999, SyncStage.HeldObjects, 101f), "wrong client stage ignored");
+Check(!staged.MarkStage(100, SyncStage.PlayerValues, 101f) && staged.Active == 100, "partial stage waits");
+Check(!staged.MarkStage(100, SyncStage.HeldObjects, 102f) && staged.Active == 100, "core done arms grace but waits for levels");
+Check(!staged.ActiveCoreGraceExpired(106.9f) && !staged.Ready(106.9f), "grace period active before 5s");
+Check(staged.MarkStage(100, SyncStage.PlayerLevels, 103f) && !staged.Busy, "all 3 checkpoints release slot");
+
+// Missing optional PlayerLevels falls back cleanly after 5s core grace instead of 60s timeout.
+Check(staged.Enqueue(101, "micless", 200f) && staged.TryTake(200f, out _, out _, out _), "admit micless client");
+staged.SetActiveRequiredStages(101, SyncStage.OrbitSteam, SyncStage.HeldObjects | SyncStage.PlayerValues);
+Check(!staged.MarkStage(101, SyncStage.HeldObjects, 201f), "micless held objects");
+Check(!staged.MarkStage(101, SyncStage.PlayerValues, 202f) && staged.Active == 101, "micless player values");
+Check(!staged.TryCompleteCoreGrace(206.5f, out _), "grace not expired yet");
+Check(staged.Ready(207f) && staged.TryCompleteCoreGrace(207f, out var graceId) && graceId == 101 && !staged.Busy, "grace completes cleanly");
+
+// Truly stuck client (never sends HeldObjects) respects custom 60s timeout.
+Check(staged.Enqueue(102, "stuck", 300f) && staged.TryTake(300f, out _, out _, out _), "admit stuck client");
+staged.SetActiveRequiredStages(102, SyncStage.OrbitSteam, SyncStage.HeldObjects | SyncStage.PlayerValues);
+Check(!staged.ActiveExpired(359f) && staged.ActiveExpired(360f), "custom 60s timeout respected");
+staged.Clear();
+
+// Normalized More_Suits manifest: folder-name/order/visual-config independent, index-config sensitive.
+var suitFilesA = new (string, long)[] { ("Glow.png", 1024), ("advanced\\Kirby.json", 256), ("Mario.png", 2048) };
+var suitFilesB = new (string, long)[] { ("mario.png", 2048), ("./advanced/kirby.json", 256), ("GLOW.PNG", 1024) };
+var cfgVisualA = new[]
+{
+    "# comment",
+    "[General]",
+    "Disabled Suit List = UglySuit751.png,UglySuit752.png",
+    "Ignore !less-suits.txt = false",
+    "Make Suits Fit on Rack = true",
+    "Unlock All Suits = false",
+    "Max Suits = 100",
+    "Append Suit to Suit Names = false"
+};
+var cfgVisualB = new[]
+{
+    "Max Suits = 100",
+    "Disabled Suit List = uglysuit751.png,uglysuit752.png",
+    "Make Suits Fit on Rack = false",
+    "Append Suit to Suit Names = true",
+    "Unlock All Suits = false",
+    "Ignore !less-suits.txt = False"
+};
+ulong mA = LobbyStatus.ComputeNormalizedSuitManifest(suitFilesA, cfgVisualA);
+ulong mB = LobbyStatus.ComputeNormalizedSuitManifest(suitFilesB, cfgVisualB);
+Check(mA != 0 && mA == mB, "normalized suit manifest ignores folder layout, order and visual-only config");
+var cfgIndexChanged = cfgVisualB.Select(l => l.StartsWith("Max Suits") ? "Max Suits = 50" : l).ToArray();
+ulong mC = LobbyStatus.ComputeNormalizedSuitManifest(suitFilesB, cfgIndexChanged);
+Check(mC != 0 && mC != mA, "normalized suit manifest reacts to index-affecting config");
+Check(LobbyStatus.ComputeNormalizedSuitManifest(Array.Empty<(string, long)>(), cfgVisualA) == 0, "empty suit list yields zero manifest");
+Check(LobbyStatus.ComputeNormalizedSuitManifest(suitFilesA, null) != 0, "missing config file still computes non-zero manifest");
+
+// Bidirectional 1.2.0 <-> 1.2.1 suit manifest backward compatibility.
+ulong legacySig = 0x1122334455667788UL;
+Check(LobbyStatus.SuitManifestMatches(mA, mA, legacySig), "1.2.1 host accepts 1.2.1 normalized manifest");
+Check(LobbyStatus.SuitManifestMatches(legacySig, mA, legacySig), "1.2.1 host accepts 1.2.0 legacy manifest");
+Check(!LobbyStatus.SuitManifestMatches(0UL, mA, legacySig), "zero manifest never matches");
+Check(!LobbyStatus.SuitManifestMatches(0x9999UL, mA, legacySig), "mismatched manifest rejected");
+Check(LobbyStatus.SelectSuitManifestForHost(true, mA, legacySig) == mA, "1.2.1 client sends normalized manifest to C2 host");
+Check(LobbyStatus.SelectSuitManifestForHost(false, mA, legacySig) == legacySig, "1.2.1 client falls back to legacy manifest for 1.2.0 C1 host");
+
 RoundSnapshotTests.Run();
 Console.WriteLine("StayLobby offline smoke checks passed.");

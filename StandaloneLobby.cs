@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using GameNetcodeStuff;
 using HarmonyLib;
 using Unity.Netcode;
 using UnityEngine;
@@ -13,7 +14,9 @@ namespace StayLobby
     {
         private static NetworkConfig adjustedConfig;
         private static int previousTimeout;
-        private const int ApprovalWindow = JoinQueue<Response>.Timeout + 5;
+        private static int appliedTimeout;
+
+        private static int ApprovalWindow => Settings.ClampedJoinTimeout + 5;
 
         [HarmonyPrefix, HarmonyPatch(typeof(NetworkManager), nameof(NetworkManager.StartHost))]
         private static void PrepareHost(NetworkManager __instance)
@@ -39,19 +42,22 @@ namespace StayLobby
 
         private static void ExtendTimeout(NetworkConfig config)
         {
-            if (config.ClientConnectionBufferTimeout >= ApprovalWindow) return;
+            int target = ApprovalWindow;
+            if (config.ClientConnectionBufferTimeout >= target) return;
             adjustedConfig = config;
             previousTimeout = config.ClientConnectionBufferTimeout;
-            config.ClientConnectionBufferTimeout = ApprovalWindow;
-            Plugin.DebugLog($"approval timeout {previousTimeout}->{ApprovalWindow}s");
+            appliedTimeout = target;
+            config.ClientConnectionBufferTimeout = target;
+            Plugin.DebugLog($"approval timeout {previousTimeout}->{target}s");
         }
 
         [HarmonyPrefix, HarmonyPatch(typeof(GameNetworkManager), "SetInstanceValuesBackToDefault")]
         private static void Restore()
         {
-            if (adjustedConfig?.ClientConnectionBufferTimeout == ApprovalWindow)
+            if (adjustedConfig != null && appliedTimeout > 0 && adjustedConfig.ClientConnectionBufferTimeout == appliedTimeout)
                 adjustedConfig.ClientConnectionBufferTimeout = previousTimeout;
             adjustedConfig = null;
+            appliedTimeout = 0;
         }
     }
 
@@ -59,10 +65,81 @@ namespace StayLobby
     internal static class StandaloneLobby
     {
         private static readonly JoinQueue<Response> queue = new();
+        private static readonly System.Reflection.MethodInfo cancelStartGameMethod =
+            AccessTools.Method(typeof(StartMatchLever), "CancelStartGame");
+        private static SyncStage installedStages = SyncStage.HeldObjects;
+        private static bool heldObjectsRpcHooked;
         private static ulong lastDenied;
         private static float nextDenialNotice;
         private static Coroutine admission;
         private static StartOfRound host;
+
+        internal static void InstallCheckpoints(Harmony harmony)
+        {
+            installedStages = SyncStage.HeldObjects;
+            heldObjectsRpcHooked = TryPatchRpc(harmony, typeof(StartOfRound), "__rpc_handler_682230258",
+                nameof(OnHeldObjectsRpc), SyncStage.HeldObjects);
+            // V81 calls 0-arg SyncAllPlayerLevelsServerRpc() at the end of SyncShipUnlockablesClientRpc
+            // and 2-arg SyncAllPlayerLevelsServerRpc(int, int) during level sync; hook both.
+            TryPatchRpc(harmony, typeof(HUDManager), "__rpc_handler_2352591293",
+                nameof(OnPlayerLevelsRpc), SyncStage.PlayerLevels);
+            TryPatchRpc(harmony, typeof(HUDManager), "__rpc_handler_4217433937",
+                nameof(OnPlayerLevelsRpc), SyncStage.PlayerLevels);
+            TryPatchRpc(harmony, typeof(PlayerControllerB), "__rpc_handler_2504133785",
+                nameof(OnPlayerValuesRpc), SyncStage.PlayerValues);
+            Plugin.DebugLog($"standalone sync checkpoints active: {installedStages}");
+        }
+
+        private static bool TryPatchRpc(Harmony harmony, Type targetType, string rpcHandlerName, string postfixName, SyncStage stage)
+        {
+            var target = AccessTools.DeclaredMethod(targetType, rpcHandlerName);
+            if (target == null)
+            {
+                Plugin.Log.LogWarning($"Sync checkpoint {targetType.Name}.{rpcHandlerName} not found; continuing without {stage}.");
+                return false;
+            }
+            try
+            {
+                harmony.Patch(target, postfix: new HarmonyMethod(typeof(StandaloneLobby), postfixName));
+                installedStages |= stage;
+                return true;
+            }
+            catch (Exception e)
+            {
+                Plugin.Log.LogWarning($"Sync checkpoint {targetType.Name}.{rpcHandlerName} unavailable: {e.Message}");
+                return false;
+            }
+        }
+
+        private static void OnHeldObjectsRpc(NetworkBehaviour __0, __RpcParams __2) =>
+            MarkSyncStage(StartOfRound.Instance, __2.Server.Receive.SenderClientId, SyncStage.HeldObjects);
+
+        private static void OnPlayerLevelsRpc(NetworkBehaviour __0, __RpcParams __2) =>
+            MarkSyncStage(StartOfRound.Instance, __2.Server.Receive.SenderClientId, SyncStage.PlayerLevels);
+
+        private static void OnPlayerValuesRpc(NetworkBehaviour __0, __RpcParams __2) =>
+            MarkSyncStage(StartOfRound.Instance, __2.Server.Receive.SenderClientId, SyncStage.PlayerValues);
+
+        private static void MarkSyncStage(StartOfRound round, ulong clientId, SyncStage stage)
+        {
+            if (!round || !round.IsHost || queue.Active != clientId
+                || !round.ClientPlayerList.TryGetValue(clientId, out int slot)) return;
+            if (!queue.MarkStage(clientId, stage, Time.realtimeSinceStartup))
+            {
+                Plugin.DebugLog($"join sync progress client={clientId}, stage={stage}, done={queue.ActiveStages}/{queue.RequiredStages}");
+                return;
+            }
+            Plugin.DebugLog($"join synced client={clientId}, finalStage={stage}");
+            if (round.inShipPhase && !Spectators.IsObserver(slot))
+                WorldSync.SyncOrbitJoin(round, slot, clientId);
+        }
+
+        [HarmonyPrefix, HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
+        private static void OnLocalDisconnect()
+        {
+            if (queue.Busy)
+                CancelWaiting("房主已断开连接。");
+        }
 
         [HarmonyPrefix, HarmonyPatch(typeof(GameNetworkManager), "SetInstanceValuesBackToDefault")]
         private static void Reset()
@@ -106,6 +183,7 @@ namespace StayLobby
                 NotifyHost(__instance, __0, __1, false);
                 return;
             }
+            queue.TimeoutSeconds = Settings.ClampedJoinTimeout;
             bool waiting = queue.Busy;
             if (!queue.Enqueue(id, __1, Time.realtimeSinceStartup))
             {
@@ -207,7 +285,15 @@ namespace StayLobby
 
         private static void Process(StartOfRound round)
         {
+            queue.TimeoutSeconds = Settings.ClampedJoinTimeout;
             float now = Time.realtimeSinceStartup;
+            if (queue.TryCompleteCoreGrace(now, out ulong completed))
+            {
+                Plugin.DebugLog($"join synced via core-stage grace client={completed}");
+                if (round.inShipPhase && round.ClientPlayerList.TryGetValue(completed, out int completedSlot)
+                    && !Spectators.IsObserver(completedSlot))
+                    WorldSync.SyncOrbitJoin(round, completedSlot, completed);
+            }
             if (queue.ActiveExpired(now))
             {
                 ulong stalled = queue.Active.Value;
@@ -217,19 +303,24 @@ namespace StayLobby
                 {
                     Spectators.CancelReservation(stalled);
                     LobbyPatches.ClearClient(stalled);
-                    NetworkManager.Singleton?.DisconnectClient(stalled, "加入同步超时，请重试。");
+                    var net = NetworkManager.Singleton;
+                    net?.DisconnectClient(stalled, "加入同步超时，请重试。");
+                    NetworkHardening.ForceDisconnectTransport(net, stalled);
                 }
             }
             if (!queue.TryTake(now, out ulong id, out var response, out bool expired)) return;
-            int capacity = LobbyCapacity(GameNetworkManager.Instance);
+            var manager = GameNetworkManager.Instance;
+            int capacity = LobbyCapacity(manager);
             var transition = LobbyPatches.GetTransition(round);
             string reason = null;
+            bool isObserver = Spectators.IsReserved(id, response);
             if (!response.Approved || !response.Pending)
             {
                 queue.Remove(id);
                 Spectators.CancelReservation(id);
                 return;
             }
+            string moonBlockReason = null;
             if (expired) reason = "等待加入超时，请重试。";
             else if (capacity <= 0)
                 reason = "飞船状态已变化，请稍后重试。";
@@ -237,17 +328,44 @@ namespace StayLobby
                 reason = LobbyStatus.DescribeTransition(transition);
             else if (round.connectedPlayersAmount + 1 >= Math.Min(capacity, round.allPlayerScripts.Length))
                 reason = "Lobby is full!";
-            else if (Spectators.IsReserved(id, response) ? !LobbyPatches.CanSpectate(round, id)
-                : !round.inShipPhase || LobbyPatches.InRound(round))
+            else if (isObserver)
+            {
+                if (!LobbyPatches.CanSpectate(round, id, out moonBlockReason))
+                {
+                    string moon = round.currentLevel && !string.IsNullOrWhiteSpace(round.currentLevel.PlanetName)
+                        ? round.currentLevel.PlanetName : "未知";
+                    reason = !string.IsNullOrEmpty(moonBlockReason)
+                        ? LobbyStatus.DescribeUnsupportedMoon(moon, moonBlockReason, Settings.ShowJoinDetails.Value)
+                        : "房间状态已变化，请回到轨道后重试。";
+                }
+            }
+            else if (!round.inShipPhase || LobbyPatches.InRound(round))
                 reason = "房间状态已变化，请回到轨道后重试。";
+
             if (reason != null)
             {
                 queue.Remove(id);
                 Reject(id, response, reason);
                 return;
             }
+
+            if (isObserver)
+            {
+                queue.SetActiveRequiredStages(id, SyncStage.HeldObjects, SyncStage.HeldObjects);
+            }
+            else
+            {
+                bool steam = manager != null && !manager.disableSteam;
+                SyncStage desired = steam ? SyncStage.OrbitSteam : SyncStage.OrbitLan;
+                SyncStage required = desired & installedStages;
+                if (required == SyncStage.None) required = SyncStage.HeldObjects;
+                SyncStage core = (steam ? (SyncStage.HeldObjects | SyncStage.PlayerValues) : SyncStage.HeldObjects) & required;
+                if (core == SyncStage.None) core = SyncStage.HeldObjects;
+                queue.SetActiveRequiredStages(id, required, core);
+            }
+
             response.Pending = false;
-            Plugin.DebugLog($"join resumed client={id}");
+            Plugin.DebugLog($"join resumed client={id}, observer={isObserver}, required={queue.RequiredStages}");
         }
 
         internal static void CompleteIfActive(ulong id)
@@ -257,13 +375,13 @@ namespace StayLobby
             Plugin.DebugLog($"join synced via world sync client={id}");
         }
 
+        // Fallback when __rpc_handler_682230258 is unavailable; otherwise handled via RPC handler.
         [HarmonyPostfix, HarmonyPatch(typeof(StartOfRound), "SyncAlreadyHeldObjectsServerRpc")]
         private static void OnRosterSync(StartOfRound __instance, int __0)
         {
+            if (heldObjectsRpcHooked) return;
             ulong id = unchecked((uint)__0);
-            if (!__instance.IsHost || queue.Active != id || !__instance.ClientPlayerList.ContainsKey(id)) return;
-            queue.Remove(id);
-            Plugin.DebugLog($"join synced client={id}");
+            MarkSyncStage(__instance, id, SyncStage.HeldObjects);
         }
 
         [HarmonyPrefix, HarmonyPatch(typeof(StartOfRound), "OnClientDisconnect")]
@@ -287,9 +405,22 @@ namespace StayLobby
         private static bool WaitForQueue(StartOfRound __instance)
         {
             if (!Settings.WaitForSync.Value || !queue.Busy || !__instance.IsHost || !__instance.inShipPhase) return true;
-            UnityEngine.Object.FindObjectOfType<StartMatchLever>()?.CancelStartGameClientRpc();
+            var lever = UnityEngine.Object.FindFirstObjectByType<StartMatchLever>();
+            if (lever)
+            {
+                cancelStartGameMethod?.Invoke(lever, null);
+                lever.CancelStartGameClientRpc();
+                if (lever.triggerScript) lever.triggerScript.interactable = true;
+            }
             HUDManager.Instance?.DisplayTip("等待玩家加入", "玩家同步完成后，请重新拉杆。");
             return false;
+        }
+
+        [HarmonyPostfix, HarmonyPatch(typeof(StartMatchLever), "CancelStartGame")]
+        private static void RestoreLeverInteractable(StartMatchLever __instance)
+        {
+            if (__instance && __instance.triggerScript && !__instance.leverHasBeenPulled)
+                __instance.triggerScript.interactable = true;
         }
     }
 }

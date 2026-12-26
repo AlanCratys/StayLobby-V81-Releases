@@ -12,7 +12,7 @@ using Unity.Netcode;
 
 namespace StayLobby
 {
-    [BepInPlugin(Id, "StayLobby V81", "1.2.0")]
+    [BepInPlugin(Id, "StayLobby V81", "1.2.1")]
     [BepInIncompatibility("StayLobby")]
     [BepInDependency(LobbyControlAdapter.Id, BepInDependency.DependencyFlags.SoftDependency)]
     public sealed class Plugin : BaseUnityPlugin
@@ -72,12 +72,15 @@ namespace StayLobby
         {
             Log = Logger;
             Settings.Bind(Config);
-            DebugLog($"lateJoin={Settings.EnableLateJoin.Value}, debug={Settings.DebugEnabled}, manualDebug={Settings.EnableDebugLogging.Value}, allowMixed={Settings.AllowMixedLobby.Value}, " +
+            if (BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey("twig.latecompany"))
+                Logger.LogWarning("检测到 LateCompany (twig.latecompany) 与 StayLobby 存在连接审批与大厅控制冲突，建议移除 LateCompany 以避免入房异常。");
+            DebugLog($"lateJoin={Settings.EnableLateJoin.Value}, debug={Settings.DebugEnabled}, manualDebug={Settings.EnableDebugLogging.Value}, allowMixed={Settings.AllowMixedLobby.Value}, hideExtraSuits={Settings.HideExtraSuitsForUnverifiedClients.Value}, " +
                 $"notifications={Settings.ShowJoinNotifications.Value}, status={Settings.ShowLobbyStatus.Value}, details={Settings.ShowJoinDetails.Value}, " +
-                $"queue={Settings.EnableQueue.Value}, waitForSync={Settings.WaitForSync.Value}, invites={Settings.EnableInvites.Value}");
+                $"queue={Settings.EnableQueue.Value}, waitForSync={Settings.WaitForSync.Value}, invites={Settings.EnableInvites.Value}, joinTimeout={Settings.ClampedJoinTimeout}s, shipSaveCap={Settings.ClampedShipItemSaveLimit}");
             var harmony = new Harmony(Id);
             try
             {
+                harmony.PatchAll(typeof(NetworkHardening));
                 harmony.PatchAll(typeof(LobbyPatches));
                 harmony.PatchAll(typeof(ApprovalTimeout));
                 harmony.PatchAll(typeof(Spectators));
@@ -102,9 +105,11 @@ namespace StayLobby
                 else
                 {
                     harmony.PatchAll(typeof(StandaloneLobby));
+                    StandaloneLobby.InstallCheckpoints(harmony);
+                    StandaloneNetworkHardening.Install(harmony);
                     Logger.LogInfo("StayLobby standalone join queue ready");
                 }
-                Logger.LogInfo("StayLobby 1.2.0 spectator patches ready");
+                Logger.LogInfo("StayLobby 1.2.1 spectator patches ready");
             }
             catch (Exception exception)
             {
@@ -173,14 +178,18 @@ namespace StayLobby
         private static LobbyPhase phase;
         private static string originalName;
         private static string markedName;
+        private static bool lobbyCompatShieldedVanilla;
         internal const string ProtocolKey = "ALAN_StayLobby";
         internal const string Protocol = LobbyStatus.Protocol;
         private const string CapabilityKey = "ALAN_SL_C1";
+        private const string CapabilityV2Key = "ALAN_SL_C2";
         private static readonly HashSet<ulong> suitPeers = new();
         private static readonly HashSet<ulong> voicePeers = new();
         internal static bool CanReadVoice(ulong id) => voicePeers.Contains(id);
         internal static bool CanReadSuits(ulong id) => id == NetworkManager.ServerClientId || suitPeers.Contains(id);
-        internal static byte[] LocalCapabilities() => LobbyStatus.CapabilityMarker(MixedLobby.SuitManifest());
+        internal static byte[] LocalCapabilities(bool hostSupportsNormalized = true) =>
+            LobbyStatus.CapabilityMarker(LobbyStatus.SelectSuitManifestForHost(
+                hostSupportsNormalized, MixedLobby.SuitManifest(), MixedLobby.LegacySuitManifest()));
         private const string MixedKey = "ALAN_SL_Mixed";
         private const string OccupancyKey = "ALAN_SL_Occupied";
         private static int publishedCount;
@@ -195,9 +204,11 @@ namespace StayLobby
             mixedCapable.Clear();
             suitPeers.Clear();
             voicePeers.Clear();
+            lobbyCompatShieldedVanilla = false;
             __1.SetData(ProtocolKey, Protocol);
             __1.SetData(MixedKey, "1");
             __1.SetData(CapabilityKey, "1");
+            __1.SetData(CapabilityV2Key, "1");
         }
 
         [HarmonyPostfix, HarmonyPriority(Priority.Last)]
@@ -206,8 +217,10 @@ namespace StayLobby
         {
             if (__instance.disableSteam || __instance.currentLobby?.GetData(ProtocolKey) != Protocol) return;
             var config = NetworkManager.Singleton.NetworkConfig;
-            var marker = __instance.currentLobby.Value.GetData(CapabilityKey) == "1" ? LocalCapabilities() :
-                __instance.currentLobby.Value.GetData(MixedKey) == "1" ? LobbyStatus.MixedMarker : LobbyStatus.Marker;
+            var lobby = __instance.currentLobby.Value;
+            bool supportsC2 = lobby.GetData(CapabilityV2Key) == "1";
+            var marker = (supportsC2 || lobby.GetData(CapabilityKey) == "1") ? LocalCapabilities(supportsC2) :
+                lobby.GetData(MixedKey) == "1" ? LobbyStatus.MixedMarker : LobbyStatus.Marker;
             config.ConnectionData = config.ConnectionData.Concat(marker).ToArray();
         }
 
@@ -220,14 +233,16 @@ namespace StayLobby
             else voicePeers.Remove(__0.ClientNetworkId);
             bool matched = mixed || LobbyStatus.TakeMarker(ref __0.Payload, out mixed);
             suitPeers.Remove(__0.ClientNetworkId);
-            if (suits != 0 && suits == MixedLobby.SuitManifest()) suitPeers.Add(__0.ClientNetworkId);
+            if (LobbyStatus.SuitManifestMatches(suits, MixedLobby.SuitManifest(), MixedLobby.LegacySuitManifest()))
+                suitPeers.Add(__0.ClientNetworkId);
             Plugin.DebugLog($"suit manifest client={__0.ClientNetworkId} compatible={CanReadSuits(__0.ClientNetworkId)}");
             Plugin.DebugLog($"request client={__0.ClientNetworkId}, phase={phase}, compatible={matched}, mixedCapable={mixed}");
             if (mixed) mixedCapable.Add(__0.ClientNetworkId);
             else mixedCapable.Remove(__0.ClientNetworkId);
             if (matched) compatible.Add(__0.ClientNetworkId);
             else compatible.Remove(__0.ClientNetworkId);
-            if (!CanReadSuits(__0.ClientNetworkId) && __0.ClientNetworkId != NetworkManager.ServerClientId)
+            if (Settings.HideExtraSuitsForUnverifiedClients.Value
+                && !CanReadSuits(__0.ClientNetworkId) && __0.ClientNetworkId != NetworkManager.ServerClientId)
             {
                 try { MixedLobby.ProtectSuitRack(); }
                 catch (Exception e) { Plugin.Log.LogWarning($"suit visibility unavailable: {e.Message}"); }
@@ -255,7 +270,26 @@ namespace StayLobby
             originalName = lobby.GetData("name");
             markedName = null;
             publishedCount = 0;
+            lobbyCompatShieldedVanilla = LobbyStatus.IsLobbyCompatVanillaShielded(
+                lobby.GetData("modded"), lobby.GetData("_joinable"), lobby.GetData("joinable"));
+            if (lobbyCompatShieldedVanilla)
+                Plugin.DebugLog("LobbyCompatibility vanilla joinable shield detected; syncing _joinable while preserving joinable=false");
             PublishOccupancy(__instance, lobby, true);
+        }
+
+        // Preserve LobbyCompatibility's vanilla-client shield (joinable=false, _joinable=true/false)
+        // whenever StayLobby, LobbyControl or vanilla toggles SetLobbyJoinable on our tracked lobby.
+        [HarmonyPostfix, HarmonyPriority(Priority.Last)]
+        [HarmonyPatch(typeof(GameNetworkManager), nameof(GameNetworkManager.SetLobbyJoinable))]
+        private static void SyncLobbyCompatibilityJoinable(GameNetworkManager __instance, bool joinable)
+        {
+            if (!IsTracked(StartOfRound.Instance, __instance)) return;
+            var lobby = __instance.currentLobby.Value;
+            if (!lobbyCompatShieldedVanilla && !LobbyStatus.HasLobbyCompatJoinableKey(lobby.GetData("modded"), lobby.GetData("_joinable")))
+                return;
+            lobby.SetData("_joinable", joinable ? "true" : "false");
+            if (joinable && lobbyCompatShieldedVanilla)
+                lobby.SetData("joinable", "false");
         }
 
         [HarmonyPrefix]
@@ -269,6 +303,7 @@ namespace StayLobby
             originalName = null;
             markedName = null;
             publishedCount = 0;
+            lobbyCompatShieldedVanilla = false;
             compatible.Clear();
             mixedCapable.Clear();
             suitPeers.Clear();
@@ -287,12 +322,18 @@ namespace StayLobby
         internal static bool IsTransitioning(StartOfRound round) =>
             IsTracked(round, GameNetworkManager.Instance) && GetTransition(round) != DynamicTransition.None;
 
-        internal static string ArrivalRejectionReason(StartOfRound round)
+        internal static string ArrivalRejectionReason(StartOfRound round, string moonBlockReason = null)
         {
             var transition = GetTransition(round);
-            return transition != DynamicTransition.None
-                ? LobbyStatus.DescribeTransition(transition)
-                : "房间状态已变化，请返回轨道后重试。";
+            if (transition != DynamicTransition.None)
+                return LobbyStatus.DescribeTransition(transition);
+            if (!string.IsNullOrEmpty(moonBlockReason))
+            {
+                string moon = round && round.currentLevel && !string.IsNullOrWhiteSpace(round.currentLevel.PlanetName)
+                    ? round.currentLevel.PlanetName : "未知";
+                return LobbyStatus.DescribeUnsupportedMoon(moon, moonBlockReason, Settings.ShowJoinDetails.Value);
+            }
+            return "房间状态已变化，请返回轨道后重试。";
         }
 
         internal static bool CanReadRoster(ulong id) => id == NetworkManager.ServerClientId || compatible.Contains(id);
@@ -305,13 +346,21 @@ namespace StayLobby
             && GetTransition(StartOfRound.Instance) == DynamicTransition.None;
 
         internal static bool CanSpectate(StartOfRound round, ulong client) =>
-            IsTracked(round, GameNetworkManager.Instance) && LobbyStatus.CanSpectate(phase, round.shipHasLanded,
+            CanSpectate(round, client, out _);
+
+        internal static bool CanSpectate(StartOfRound round, ulong client, out string moonBlockReason)
+        {
+            moonBlockReason = null;
+            bool baseAllowed = IsTracked(round, GameNetworkManager.Instance) && LobbyStatus.CanSpectate(phase, round.shipHasLanded,
                 round.shipIsLeaving, round.shipLeftAutomatically,
                 round.beganLoadingNewLevel || round.newGameIsLoading || round.travellingToNewLevel
                     || round.firingPlayersCutsceneRunning || round.suckingPlayersOutOfShip,
                 round.allPlayersDead, round.livingPlayers,
                 LobbyStatus.SupportsJoin(Settings.EnableLateJoin.Value, compatible.Contains(client), HasVanilla(round),
                     Settings.AllowMixedLobby.Value, mixedCapable.Contains(client)));
+            if (!baseAllowed) return false;
+            return MoonCompatibility.CanLateJoinCurrentMoon(round, out moonBlockReason);
+        }
 
         [HarmonyPrefix]
         [HarmonyPriority(Priority.Last)]
@@ -495,7 +544,7 @@ namespace StayLobby
                 Plugin.DebugLog($"approval client={__0.ClientNetworkId}, phase={phase}, transition={transition}, connected={round.connectedPlayersAmount + 1}, " +
                     $"living={round.livingPlayers}, observers={Spectators.Count}, hasVanilla={HasVanilla(round)}, mixedCapable={mixedCapable.Contains(__0.ClientNetworkId)}");
 
-            if (!__1.Approved && !LobbyStatus.CanReplaceDenial(__1.Reason))
+            if (!__1.Approved && !LobbyStatus.CanReplaceDenial(__1.Reason, transition))
             {
                 Plugin.DebugLog($"preserved external denial client={__0.ClientNetworkId}");
                 return;
@@ -511,19 +560,30 @@ namespace StayLobby
                 return;
             }
 
-            if (__1.Approved && CanSpectate(round, __0.ClientNetworkId))
+            string moonBlockReason = null;
+            if (__1.Approved && CanSpectate(round, __0.ClientNetworkId, out moonBlockReason))
             {
                 Spectators.Reserve(__0.ClientNetworkId, __1);
                 Plugin.DebugLog($"spectator reserved client={__0.ClientNetworkId}");
                 return;
             }
 
+            var level = round.currentLevel;
+            string moon = level != null && !string.IsNullOrWhiteSpace(level.PlanetName) ? level.PlanetName : "未知";
+            if (!string.IsNullOrEmpty(moonBlockReason))
+            {
+                Plugin.Log.LogInfo($"Blocked mid-round spectate client={__0.ClientNetworkId} on moon={moon}: {moonBlockReason}");
+                __1.Approved = false;
+                __1.Pending = false;
+                __1.CreatePlayerObject = false;
+                __1.Reason = LobbyStatus.DescribeUnsupportedMoon(moon, moonBlockReason, Settings.ShowJoinDetails.Value);
+                return;
+            }
+
             Plugin.DebugLog($"denied client={__0.ClientNetworkId}, phase={phase}, approvedBefore={__1.Approved}, " +
                 $"lateJoin={Settings.EnableLateJoin.Value}, vanillaCrew={HasVanilla(round)}, living={round.livingPlayers}, " +
                 $"landed={round.shipHasLanded}, leaving={round.shipIsLeaving}, wiped={round.allPlayersDead}");
-            var level = round.currentLevel;
             var time = TimeOfDay.Instance;
-            string moon = level != null && !string.IsNullOrWhiteSpace(level.PlanetName) ? level.PlanetName : "未知";
             string clock = level != null && level.planetHasTime && time != null
                 ? LobbyStatus.Clock(time.normalizedTimeOfDay, time.numberOfHours)
                 : "无";
